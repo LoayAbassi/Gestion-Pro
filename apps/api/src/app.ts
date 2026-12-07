@@ -9,7 +9,8 @@ import purchasingRoutes from "./routes/purchasing.js";
 import inventoryRoutes from "./routes/inventory.js";
 import financeRoutes from "./routes/finance.js";
 import adminRoutes from "./routes/admin.js";
-import { authenticate } from "./middleware/auth.js";
+import { authenticate, requirePasswordChangeComplete } from "./middleware/auth.js";
+import { requestLogger, writeLog } from "./lib/logger.js";
 
 export const app = express();
 const webOrigin = process.env.WEB_ORIGIN ?? "http://localhost:3000";
@@ -24,9 +25,11 @@ if (process.env.NODE_ENV === "production" && (!process.env.WEB_ORIGIN || /localh
 app.disable("x-powered-by");
 app.use(cors({ origin: allowedOrigins, methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"], allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key"] }));
 app.use(express.json({ limit: "1mb" }));
+app.use(requestLogger);
 app.get("/api/v1/health", (_request, response) => response.json({ status: "ok" }));
 app.use("/api/v1/auth", authRoutes);
 app.use("/api/v1", authenticate);
+app.use("/api/v1", requirePasswordChangeComplete);
 app.use("/api/v1", catalogRoutes);
 app.use("/api/v1", partiesRoutes);
 app.use("/api/v1/sales", salesRoutes);
@@ -37,8 +40,16 @@ app.use("/api/v1", adminRoutes);
 
 app.use((_request, response) => response.status(404).json({ error: { code: "NOT_FOUND", message: "API endpoint not found" } }));
 
-const errorHandler: ErrorRequestHandler = (error: unknown, _request, response, _next) => {
-  console.error(error);
+export const errorHandler: ErrorRequestHandler = (error: unknown, request, response, _next) => {
+  const errorName = error instanceof Error ? error.name : "UnknownError";
+  writeLog("error", "unhandled_api_error", {
+    requestId: response.locals.requestId,
+    method: request.method,
+    path: request.path,
+    userId: request.authUser?.id,
+    errorName,
+    ...(process.env.NODE_ENV !== "production" && error instanceof Error ? { stack: error.stack } : {}),
+  });
   if (response.headersSent) return;
   response.status(500).json({ error: { code: "INTERNAL_ERROR", message: "An unexpected server error occurred" } });
 };

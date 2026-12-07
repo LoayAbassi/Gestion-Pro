@@ -54,6 +54,24 @@ export function extendedMinor(quantityMilli: string | bigint, unitPriceMinor: st
   return (remainder < 0n ? -remainder : remainder) >= 500n ? quotient + (numerator < 0n ? -1n : 1n) : quotient;
 }
 
+export function quantityToMilli(value: string) {
+  return decimalToScale(value, 1000n);
+}
+
+export function moneyToMinor(value: string) {
+  return decimalToScale(value, 1000n);
+}
+
+function decimalToScale(value: string, scale: bigint): bigint | null {
+  const trimmed = value.trim();
+  const match = /^(-?)(\d+)(?:\.(\d{0,3}))?$/.exec(trimmed);
+  if (!match) return null;
+  const sign = match[1] === "-" ? -1n : 1n;
+  const whole = BigInt(match[2] ?? "0");
+  const fraction = BigInt(((match[3] ?? "") + "000").slice(0, 3));
+  return sign * (whole * scale + fraction);
+}
+
 export function dateLabel(value: string) {
   return new Intl.DateTimeFormat("fr-TN", { day: "2-digit", month: "short", year: "numeric" }).format(new Date(value));
 }

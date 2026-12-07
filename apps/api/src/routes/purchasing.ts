@@ -1,14 +1,17 @@
 import { Router } from "express";
 import { supplierBillSchema } from "@gestionpro/shared";
 import { prisma } from "../db.js";
-import { getAuthUser, requireAdmin } from "../middleware/auth.js";
+import { getAuthUser, requirePermission } from "../middleware/auth.js";
 import { writeAudit } from "../lib/audit.js";
 import { moneyToMinor, multiplyQuantityByUnitPrice, newReference, quantityToMilli, toJsonSafe } from "../lib/values.js";
 import { routeParam } from "../lib/route-param.js";
 import { invalidPage, parsePageParams, sendPaginated } from "../lib/pagination.js";
 
 const router = Router();
-router.use(requireAdmin);
+router.use((request, response, next) => {
+  if (!request.path.startsWith("/supplier-bills")) { next(); return; }
+  requirePermission(request.method === "GET" ? "purchasing:read" : "purchasing:write")(request, response, next);
+});
 
 router.get("/supplier-bills", async (request, response) => {
   const page = parsePageParams(request);

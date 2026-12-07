@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { hash } from "bcryptjs";
+import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { prisma } from "../db.js";
 import { getAuthUser, requireAdmin } from "../middleware/auth.js";
@@ -25,6 +26,19 @@ router.get("/dashboard", async (request, response) => {
       prisma.product.findMany({ where: { deletedAt: null, stockQuantityMilli: { lte: 0n } }, orderBy: { name: "asc" }, take: 10 }),
     ]);
     response.json({ data: toJsonSafe({ products, customers, suppliers, pendingRequests, openRequests, salesMinor: deliveries._sum.subtotalMinor ?? 0n, expensesMinor: expenses._sum.amountMinor ?? 0n, recentRequests, outOfStock: lowStock }) });
+    return;
+  }
+  if (user.roles.includes("STAFF")) {
+    const [products, customers, pendingRequests, sales, openRequests, recentRequests, outOfStock] = await Promise.all([
+      prisma.product.count({ where: { deletedAt: null } }),
+      prisma.customer.count({ where: { deletedAt: null } }),
+      prisma.salesRequest.count({ where: { deletedAt: null, status: { in: ["PENDING", "REVIEWED"] } } }),
+      prisma.salesDelivery.aggregate({ where: { status: "CONFIRMED" }, _sum: { subtotalMinor: true } }),
+      prisma.salesRequest.findMany({ where: { deletedAt: null, status: { in: ["PENDING", "REVIEWED"] } }, include: { customer: true, lines: true }, orderBy: { createdAt: "desc" }, take: 5 }),
+      prisma.salesRequest.findMany({ include: { customer: true }, orderBy: { createdAt: "desc" }, take: 6 }),
+      prisma.product.findMany({ where: { deletedAt: null, stockQuantityMilli: { lte: 0n } }, orderBy: { name: "asc" }, take: 10 }),
+    ]);
+    response.json({ data: toJsonSafe({ products, customers, pendingRequests, salesMinor: sales._sum.subtotalMinor ?? 0n, openRequests, recentRequests, outOfStock }) });
     return;
   }
   if (!user.customerId) {
@@ -89,7 +103,7 @@ router.get("/audit-events", requireAdmin, async (request, response) => {
 router.get("/users", requireAdmin, async (request, response) => {
   const page = parsePageParams(request);
   if (!page) { invalidPage(response); return; }
-  const where = { roles: { some: { role: { name: "CLIENT" } } }, ...(request.query.includeDeleted === "true" ? {} : { deletedAt: null }), ...(page.q ? { OR: [{ name: { contains: page.q } }, { email: { contains: page.q } }, { customer: { name: { contains: page.q } } }] } : {}) };
+  const where = { roles: { some: { role: { name: { in: ["CLIENT", "STAFF"] } } } }, ...(request.query.includeDeleted === "true" ? {} : { deletedAt: null }), ...(page.q ? { OR: [{ name: { contains: page.q } }, { email: { contains: page.q } }, { customer: { name: { contains: page.q } } }] } : {}) };
   const [data, total] = await Promise.all([
     prisma.user.findMany({ where, include: { customer: true, roles: { include: { role: true } } }, orderBy: [{ name: "asc" }, { id: "asc" }], skip: page.skip, take: page.pageSize }),
     prisma.user.count({ where }),
@@ -98,22 +112,34 @@ router.get("/users", requireAdmin, async (request, response) => {
 });
 
 router.post("/users", requireAdmin, async (request, response) => {
-  const schema = z.object({ name: z.string().trim().min(1).max(120), email: z.email(), address: z.string().trim().max(500).optional().or(z.literal("")), password: z.string().min(12).max(200), confirmPassword: z.string().min(1).max(200), customerId: z.string().min(1) })
-    .refine((value) => value.password === value.confirmPassword, { path: ["confirmPassword"], message: "Les mots de passe ne correspondent pas" });
+  const schema = z.object({ name: z.string().trim().min(1).max(120), email: z.email(), address: z.string().trim().max(500).optional().or(z.literal("")), password: z.string().min(12).max(200), confirmPassword: z.string().min(1).max(200), customerId: z.string().optional(), role: z.enum(["CLIENT", "STAFF"]).default("CLIENT") })
+    .superRefine((value, context) => {
+      if (value.password !== value.confirmPassword) context.addIssue({ code: "custom", path: ["confirmPassword"], message: "Les mots de passe ne correspondent pas" });
+      if (value.role === "CLIENT" && !value.customerId) context.addIssue({ code: "custom", path: ["customerId"], message: "Choisissez un client existant" });
+      if (value.role === "STAFF" && value.customerId) context.addIssue({ code: "custom", path: ["customerId"], message: "Un employe ne peut pas etre lie a un client" });
+    });
   const parsed = schema.safeParse(request.body);
   if (!parsed.success) {
     response.status(400).json({ error: { code: "VALIDATION_ERROR", message: "Check user fields", details: parsed.error.flatten() } });
     return;
   }
-  const customer = await prisma.customer.findFirst({ where: { id: parsed.data.customerId, deletedAt: null } });
-  const role = await prisma.role.findUnique({ where: { name: "CLIENT" } });
-  if (!customer || !role) {
-    response.status(400).json({ error: { code: "INVALID_CUSTOMER", message: "Select an active client account" } });
+  const [customer, role, duplicate] = await Promise.all([
+    parsed.data.role === "CLIENT" && parsed.data.customerId ? prisma.customer.findFirst({ where: { id: parsed.data.customerId, deletedAt: null } }) : null,
+    prisma.role.findUnique({ where: { name: parsed.data.role } }),
+    prisma.user.findUnique({ where: { email: parsed.data.email.trim().toLowerCase() }, select: { id: true } }),
+  ]);
+  const alreadyLinked = customer ? await prisma.user.findUnique({ where: { customerId: customer.id }, select: { id: true } }) : null;
+  if (duplicate || alreadyLinked) {
+    response.status(409).json({ error: { code: duplicate ? "EMAIL_IN_USE" : "CLIENT_ACCOUNT_EXISTS", message: duplicate ? "Cette adresse e-mail est deja utilisee" : "Ce client a deja un compte de connexion" } });
+    return;
+  }
+  if ((parsed.data.role === "CLIENT" && !customer) || !role) {
+    response.status(400).json({ error: { code: "INVALID_CUSTOMER_OR_ROLE", message: "Choisissez un client actif et un role valide" } });
     return;
   }
   const actor = getAuthUser(request);
   const user = await prisma.user.create({ data: {
-    name: parsed.data.name, email: parsed.data.email.trim().toLowerCase(), address: parsed.data.address || null, passwordHash: await hash(parsed.data.password, 12), customerId: customer.id,
+    name: parsed.data.name, email: parsed.data.email.trim().toLowerCase(), address: parsed.data.address || null, passwordHash: await hash(parsed.data.password, 12), customerId: customer?.id ?? null, mustChangePassword: true,
     roles: { create: { roleId: role.id } },
   }, include: { customer: true, roles: { include: { role: true } } } });
   const { passwordHash: _passwordHash, ...safeUser } = user;
@@ -123,7 +149,7 @@ router.post("/users", requireAdmin, async (request, response) => {
 
 router.patch("/users/:id", requireAdmin, async (request, response) => {
   const schema = z.object({
-    name: z.string().trim().min(1).max(120), email: z.email(), address: z.string().trim().max(500).optional().or(z.literal("")), customerId: z.string().min(1),
+    name: z.string().trim().min(1).max(120), email: z.email(), address: z.string().trim().max(500).optional().or(z.literal("")), customerId: z.string().optional(), role: z.enum(["CLIENT", "STAFF"]).optional(),
     password: z.string().min(12).max(200).optional().or(z.literal("")),
     confirmPassword: z.string().max(200).optional().or(z.literal("")),
   }).superRefine((value, context) => {
@@ -140,25 +166,60 @@ router.patch("/users/:id", requireAdmin, async (request, response) => {
     response.status(400).json({ error: { code: passwordMismatch ? "PASSWORD_MISMATCH" : "VALIDATION_ERROR", message: passwordMismatch ? "Les mots de passe ne correspondent pas" : "Verifiez les informations du compte", details: parsed.error.flatten() } });
     return;
   }
-  const before = await prisma.user.findFirst({ where: { id: routeParam(request), deletedAt: null } });
+  const before = await prisma.user.findFirst({ where: { id: routeParam(request), deletedAt: null }, include: { roles: { include: { role: true } } } });
   if (!before) {
     response.status(404).json({ error: { code: "NOT_FOUND", message: "Compte utilisateur introuvable" } });
     return;
   }
-  const customer = await prisma.customer.findFirst({ where: { id: parsed.data.customerId, deletedAt: null } });
-  const duplicate = await prisma.user.findFirst({ where: { email: parsed.data.email.toLowerCase(), id: { not: before.id } } });
-  if (!customer || duplicate) {
-    response.status(400).json({ error: { code: !customer ? "INVALID_CUSTOMER" : "EMAIL_IN_USE", message: !customer ? "Choisissez un compte client actif" : "Cette adresse e-mail est deja utilisee" } });
+  const roleName = parsed.data.role ?? before.roles.find(({ role }) => ["CLIENT", "STAFF"].includes(role.name))?.role.name;
+  if (!roleName || !["CLIENT", "STAFF"].includes(roleName)) {
+    response.status(400).json({ error: { code: "INVALID_ROLE", message: "Role must be CLIENT or STAFF" } });
     return;
   }
+  const customer = roleName === "CLIENT" && parsed.data.customerId ? await prisma.customer.findFirst({ where: { id: parsed.data.customerId, deletedAt: null } }) : null;
+  const hasClientIdForStaff = roleName === "STAFF" && Boolean(parsed.data.customerId);
+  const duplicate = await prisma.user.findFirst({ where: { email: parsed.data.email.toLowerCase(), id: { not: before.id } } });
+  const linked = customer ? await prisma.user.findFirst({ where: { customerId: customer.id, id: { not: before.id } } }) : null;
+  if ((roleName === "CLIENT" && !customer) || duplicate || linked || hasClientIdForStaff) {
+    const code = duplicate ? "EMAIL_IN_USE" : linked ? "CLIENT_ACCOUNT_EXISTS" : hasClientIdForStaff ? "INVALID_CUSTOMER" : "INVALID_CUSTOMER";
+    response.status(duplicate || linked ? 409 : 400).json({ error: { code, message: duplicate ? "Cette adresse e-mail est deja utilisee" : linked ? "Ce client a deja un compte de connexion" : "Choisissez un compte client actif pour un role client" } });
+    return;
+  }
+  const role = await prisma.role.findUnique({ where: { name: roleName } });
+  if (!role) { response.status(400).json({ error: { code: "INVALID_ROLE", message: "Role not configured" } }); return; }
   const after = await prisma.user.update({ where: { id: before.id }, data: {
-    name: parsed.data.name, email: parsed.data.email.trim().toLowerCase(), address: parsed.data.address || null, customerId: customer.id,
-    ...(parsed.data.password ? { passwordHash: await hash(parsed.data.password, 12) } : {}),
+    name: parsed.data.name, email: parsed.data.email.trim().toLowerCase(), address: parsed.data.address || null, customerId: customer?.id ?? null,
+    ...(parsed.data.password ? { passwordHash: await hash(parsed.data.password, 12), mustChangePassword: true } : {}),
+    roles: { deleteMany: {}, create: { roleId: role.id } },
   }, include: { customer: true, roles: { include: { role: true } } } });
-  const { passwordHash: _passwordHash, ...safeBefore } = before;
+  const { passwordHash: _passwordHash, roles: _oldRoles, ...safeBefore } = before;
   const { passwordHash: _newPasswordHash, ...safeAfter } = after;
   await writeAudit(prisma.auditEvent, getAuthUser(request).id, "UPDATE", "User", after.id, safeBefore, safeAfter, request.ip);
   response.json({ data: toJsonSafe(safeAfter) });
+});
+
+router.patch("/users/:id/access", requireAdmin, async (request, response) => {
+  const parsed = z.object({ isActive: z.boolean() }).safeParse(request.body);
+  if (!parsed.success) { response.status(400).json({ error: { code: "VALIDATION_ERROR", message: "isActive must be true or false" } }); return; }
+  const actor = getAuthUser(request);
+  const id = routeParam(request);
+  if (id === actor.id && !parsed.data.isActive) { response.status(409).json({ error: { code: "SELF_DEACTIVATION", message: "You cannot deactivate your own account" } }); return; }
+  const user = await prisma.user.findFirst({ where: { id, deletedAt: null } });
+  if (!user) { response.status(404).json({ error: { code: "NOT_FOUND", message: "User not found" } }); return; }
+  const updated = await prisma.user.update({ where: { id }, data: { isActive: parsed.data.isActive } });
+  await writeAudit(prisma.auditEvent, actor.id, parsed.data.isActive ? "ACTIVATE_USER" : "DEACTIVATE_USER", "User", id, { isActive: user.isActive }, { isActive: updated.isActive }, request.ip);
+  response.json({ data: { id, isActive: updated.isActive } });
+});
+
+router.post("/users/:id/reset-password", requireAdmin, async (request, response) => {
+  const actor = getAuthUser(request);
+  const id = routeParam(request);
+  const user = await prisma.user.findFirst({ where: { id, deletedAt: null } });
+  if (!user) { response.status(404).json({ error: { code: "NOT_FOUND", message: "User not found" } }); return; }
+  const temporaryPassword = randomBytes(18).toString("base64url");
+  await prisma.user.update({ where: { id }, data: { passwordHash: await hash(temporaryPassword, 12), mustChangePassword: true } });
+  await writeAudit(prisma.auditEvent, actor.id, "RESET_USER_PASSWORD", "User", id, undefined, { passwordReset: true, mustChangePassword: true }, request.ip);
+  response.json({ data: { userId: id, temporaryPassword } });
 });
 
 router.delete("/users/:id", requireAdmin, async (request, response) => {

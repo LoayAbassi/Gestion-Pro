@@ -20,6 +20,8 @@ const permissionKeys = [
 async function main() {
   const adminRole = await prisma.role.upsert({ where: { name: "ADMIN" }, update: {}, create: { name: "ADMIN" } });
   const clientRole = await prisma.role.upsert({ where: { name: "CLIENT" }, update: {}, create: { name: "CLIENT" } });
+  const staffRole = await prisma.role.upsert({ where: { name: "STAFF" }, update: {}, create: { name: "STAFF" } });
+  const staffPermissions = new Set(["dashboard:read", "products:read", "products:write", "customers:read", "suppliers:read", "sales:read", "sales:write", "inventory:read", "inventory:write", "purchasing:read", "purchasing:write"]);
   for (const key of permissionKeys) {
     const permission = await prisma.permission.upsert({ where: { key }, update: {}, create: { key } });
     await prisma.rolePermission.upsert({
@@ -30,6 +32,12 @@ async function main() {
       await prisma.rolePermission.upsert({
         where: { roleId_permissionId: { roleId: clientRole.id, permissionId: permission.id } },
         update: {}, create: { roleId: clientRole.id, permissionId: permission.id },
+      });
+    }
+    if (staffPermissions.has(key)) {
+      await prisma.rolePermission.upsert({
+        where: { roleId_permissionId: { roleId: staffRole.id, permissionId: permission.id } },
+        update: {}, create: { roleId: staffRole.id, permissionId: permission.id },
       });
     }
   }

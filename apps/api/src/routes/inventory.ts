@@ -1,14 +1,14 @@
 import { Router } from "express";
 import { inventoryAdjustmentSchema } from "@gestionpro/shared";
 import { prisma } from "../db.js";
-import { getAuthUser, requireAdmin } from "../middleware/auth.js";
+import { getAuthUser, requirePermission } from "../middleware/auth.js";
 import { writeAudit } from "../lib/audit.js";
 import { newReference, quantityToMilli, toJsonSafe } from "../lib/values.js";
 import { routeParam } from "../lib/route-param.js";
 import { invalidPage, parsePageParams, sendPaginated } from "../lib/pagination.js";
 
 const router = Router();
-router.use(requireAdmin);
+router.use((request, response, next) => requirePermission(request.method === "GET" ? "inventory:read" : "inventory:write")(request, response, next));
 
 router.get("/balance", async (request, response) => {
   const page = parsePageParams(request);

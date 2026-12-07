@@ -23,7 +23,7 @@ router.post("/login", async (request, response) => {
     where: { email },
     include: { roles: { include: { role: { include: { permissions: { include: { permission: true } } } } } } },
   });
-  if (!user || user.deletedAt || !(await compare(parsed.data.password, user.passwordHash))) {
+  if (!user || user.deletedAt || !user.isActive || !(await compare(parsed.data.password, user.passwordHash))) {
     response.status(401).json({ error: { code: "INVALID_CREDENTIALS", message: "Email or password is incorrect" } });
     return;
   }
@@ -46,11 +46,32 @@ router.post("/login", async (request, response) => {
       customerId: user.customerId,
       roles: user.roles.map(({ role }) => role.name),
       permissions: [...new Set(user.roles.flatMap(({ role }) => role.permissions.map(({ permission }) => permission.key)))],
+      mustChangePassword: user.mustChangePassword,
     },
   });
 });
 
 router.use(authenticate);
+router.post("/change-password", async (request, response) => {
+  const schema = z.object({ password: z.string().min(12).max(200), confirmPassword: z.string().min(1).max(200) })
+    .refine((value) => value.password === value.confirmPassword, { path: ["confirmPassword"], message: "Passwords do not match" });
+  const parsed = schema.safeParse(request.body);
+  if (!parsed.success) {
+    response.status(400).json({ error: { code: "VALIDATION_ERROR", message: "Use a password of at least 12 characters and confirm it", details: parsed.error.flatten() } });
+    return;
+  }
+  const actor = getAuthUser(request);
+  const after = await prisma.user.update({ where: { id: actor.id }, data: { passwordHash: await hash(parsed.data.password, 12), mustChangePassword: false } });
+  await writeAudit(prisma.auditEvent, actor.id, "CHANGE_INITIAL_PASSWORD", "User", actor.id, undefined, { passwordChanged: true }, request.ip);
+  response.json({ user: { ...actor, name: after.name, email: after.email, address: after.address, mustChangePassword: false } });
+});
+router.use((request, response, next) => {
+  if (request.authUser?.mustChangePassword) {
+    response.status(403).json({ error: { code: "PASSWORD_CHANGE_REQUIRED", message: "Change your temporary password before continuing" } });
+    return;
+  }
+  next();
+});
 router.get("/me", (request, response) => {
   response.json({ user: getAuthUser(request) });
 });
@@ -91,7 +112,7 @@ router.patch("/me", async (request, response) => {
   }
   const after = await prisma.user.update({ where: { id: actor.id }, data: {
     name: parsed.data.name, email, address: parsed.data.address || null,
-    ...(parsed.data.newPassword ? { passwordHash: await hash(parsed.data.newPassword, 12) } : {}),
+    ...(parsed.data.newPassword ? { passwordHash: await hash(parsed.data.newPassword, 12), mustChangePassword: false } : {}),
   } });
   const safeBefore = { name: before.name, email: before.email, address: before.address };
   const safeAfter = { name: after.name, email: after.email, address: after.address, passwordChanged: Boolean(parsed.data.newPassword) };

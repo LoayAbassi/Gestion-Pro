@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { partySchema } from "@gestionpro/shared";
 import { prisma } from "../db.js";
-import { getAuthUser, requireAdmin } from "../middleware/auth.js";
+import { getAuthUser, requireAdmin, requirePermission } from "../middleware/auth.js";
 import { writeAudit } from "../lib/audit.js";
 import { toJsonSafe } from "../lib/values.js";
 import { routeParam } from "../lib/route-param.js";
@@ -9,31 +9,31 @@ import { invalidPage, parsePageParams, sendPaginated } from "../lib/pagination.j
 
 const router = Router();
 
-router.get("/customers", requireAdmin, async (request, response) => {
+router.get("/customers", requirePermission("customers:read"), async (request, response) => {
   const page = parsePageParams(request);
   if (!page) { invalidPage(response); return; }
   const includeDeleted = request.query.includeDeleted === "true";
-  const where = { ...(includeDeleted ? {} : { deletedAt: null }), ...(page.q ? { OR: [{ name: { contains: page.q } }, { email: { contains: page.q } }, { phone: { contains: page.q } }] } : {}) };
+  const where = { ...(includeDeleted ? {} : { deletedAt: null }), ...(page.q ? { OR: [{ id: page.q }, { name: { contains: page.q } }, { email: { contains: page.q } }, { phone: { contains: page.q } }] } : {}) };
   const [items, total] = await Promise.all([prisma.customer.findMany({ where, orderBy: [{ name: "asc" }, { id: "asc" }], skip: page.skip, take: page.pageSize }), prisma.customer.count({ where })]);
   sendPaginated(response, toJsonSafe(items), total, page);
 });
-router.post("/customers", requireAdmin, async (request, response) => createParty(request, response, "customer"));
-router.patch("/customers/:id", requireAdmin, async (request, response) => updateParty(request, response, "customer"));
-router.delete("/customers/:id", requireAdmin, async (request, response) => softDeleteParty(request, response, "customer"));
-router.post("/customers/:id/restore", requireAdmin, async (request, response) => restoreParty(request, response, "customer"));
+router.post("/customers", requirePermission("customers:write"), async (request, response) => createParty(request, response, "customer"));
+router.patch("/customers/:id", requirePermission("customers:write"), async (request, response) => updateParty(request, response, "customer"));
+router.delete("/customers/:id", requirePermission("customers:write"), async (request, response) => softDeleteParty(request, response, "customer"));
+router.post("/customers/:id/restore", requirePermission("customers:write"), async (request, response) => restoreParty(request, response, "customer"));
 
-router.get("/suppliers", requireAdmin, async (request, response) => {
+router.get("/suppliers", requirePermission("suppliers:read"), async (request, response) => {
   const page = parsePageParams(request);
   if (!page) { invalidPage(response); return; }
   const includeDeleted = request.query.includeDeleted === "true";
-  const where = { ...(includeDeleted ? {} : { deletedAt: null }), ...(page.q ? { OR: [{ name: { contains: page.q } }, { email: { contains: page.q } }, { phone: { contains: page.q } }] } : {}) };
+  const where = { ...(includeDeleted ? {} : { deletedAt: null }), ...(page.q ? { OR: [{ id: page.q }, { name: { contains: page.q } }, { email: { contains: page.q } }, { phone: { contains: page.q } }] } : {}) };
   const [items, total] = await Promise.all([prisma.supplier.findMany({ where, orderBy: [{ name: "asc" }, { id: "asc" }], skip: page.skip, take: page.pageSize }), prisma.supplier.count({ where })]);
   sendPaginated(response, toJsonSafe(items), total, page);
 });
-router.post("/suppliers", requireAdmin, async (request, response) => createParty(request, response, "supplier"));
-router.patch("/suppliers/:id", requireAdmin, async (request, response) => updateParty(request, response, "supplier"));
-router.delete("/suppliers/:id", requireAdmin, async (request, response) => softDeleteParty(request, response, "supplier"));
-router.post("/suppliers/:id/restore", requireAdmin, async (request, response) => restoreParty(request, response, "supplier"));
+router.post("/suppliers", requirePermission("suppliers:write"), async (request, response) => createParty(request, response, "supplier"));
+router.patch("/suppliers/:id", requirePermission("suppliers:write"), async (request, response) => updateParty(request, response, "supplier"));
+router.delete("/suppliers/:id", requirePermission("suppliers:write"), async (request, response) => softDeleteParty(request, response, "supplier"));
+router.post("/suppliers/:id/restore", requirePermission("suppliers:write"), async (request, response) => restoreParty(request, response, "supplier"));
 
 router.get("/customers/:id/ledger", async (request, response) => {
   const user = getAuthUser(request);

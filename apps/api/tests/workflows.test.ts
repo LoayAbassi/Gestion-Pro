@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { once } from "node:events";
+import express from "express";
 import { hash } from "bcryptjs";
 import { moneyToMinor, multiplyQuantityByUnitPrice, quantityToMilli } from "../src/lib/values.js";
 import { searchProducts } from "../../../packages/shared/src/catalog-search.ts";
@@ -23,7 +24,8 @@ const migration = spawnSync(process.execPath, [resolve("node_modules/prisma/buil
 if (migration.status !== 0) throw new Error(`Failed to prepare test database:\n${migration.stdout}\n${migration.stderr}`);
 
 const { prisma } = await import("../src/db.js");
-const { app } = await import("../src/app.js");
+const { app, errorHandler } = await import("../src/app.js");
+const { requestLogger } = await import("../src/lib/logger.js");
 const server = app.listen(0);
 await once(server, "listening");
 const address = server.address();
@@ -50,6 +52,47 @@ test("money and fractional quantity arithmetic stay exact", () => {
   assert.equal(moneyInput.safeParse("1.0001").success, false);
   assert.equal(quantityInput.safeParse("0.001").success, true);
   assert.equal(quantityInput.safeParse("0.000").success, false);
+});
+
+test("HTTP logging records success, client errors, and sanitized unexpected errors", async () => {
+  const testApp = express();
+  testApp.use(requestLogger);
+  testApp.get("/ok", (_request, response) => response.json({ status: "ok" }));
+  testApp.get("/boom", () => { throw new Error("sensitive internal detail"); });
+  testApp.use(errorHandler);
+  const originalLog = console.log;
+  const originalWarn = console.warn;
+  const originalError = console.error;
+  const logs: string[] = [];
+  console.log = (value?: unknown) => { if (typeof value === "string") logs.push(value); };
+  console.warn = (value?: unknown) => { if (typeof value === "string") logs.push(value); };
+  console.error = (value?: unknown) => { if (typeof value === "string") logs.push(value); };
+  const testServer = testApp.listen(0);
+  await once(testServer, "listening");
+  const address = testServer.address();
+  assert.ok(address && typeof address !== "string");
+  const testBase = `http://127.0.0.1:${address.port}`;
+  try {
+    const success = await fetch(`${testBase}/ok`);
+    assert.equal(success.status, 200);
+    assert.ok(success.headers.get("x-request-id"));
+    const missing = await fetch(`${testBase}/missing`);
+    assert.equal(missing.status, 404);
+    const failure = await fetch(`${testBase}/boom`);
+    assert.equal(failure.status, 500);
+    const body = await failure.json() as { error: { message: string } };
+    assert.equal(body.error.message.includes("sensitive internal detail"), false);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const records = logs.map((line) => JSON.parse(line) as { event?: string; status?: number; path?: string });
+    assert.ok(records.some((entry) => entry.event === "http_request" && entry.path === "/ok" && entry.status === 200));
+    assert.ok(records.some((entry) => entry.event === "http_request" && entry.path === "/missing" && entry.status === 404));
+    assert.ok(records.some((entry) => entry.event === "unhandled_api_error" && entry.path === "/boom"));
+  } finally {
+    console.log = originalLog;
+    console.warn = originalWarn;
+    console.error = originalError;
+    await new Promise<void>((resolveClose, reject) => testServer.close((error) => error ? reject(error) : resolveClose()));
+  }
 });
 
 test("product search finds partial words, ignores accents/case, and limits selectable products", () => {
@@ -140,7 +183,21 @@ test("bill, cost update, sales confirmation, ledger payment, and reversal preser
   assert.equal(editedUser.body.data.name, "Updated Portal User");
   assert.equal(editedUser.body.data.address, "2 Test Street");
   assert.equal((await call("/auth/login", { email: portalEmail, password: "PortalPassword123!" })).status, 401);
-  assert.equal((await call("/auth/login", { email: portalEmail, password: "PortalPassword456!" })).status, 200);
+  const forcedLogin = await call("/auth/login", { email: portalEmail, password: "PortalPassword456!" });
+  assert.equal(forcedLogin.status, 200);
+  assert.equal(forcedLogin.body.user.mustChangePassword, true);
+  assert.equal((await call("/products", undefined, forcedLogin.body.token)).status, 403, "temporary-password accounts cannot use business APIs");
+  const completedPassword = await call("/auth/change-password", { password: "PortalPassword789!", confirmPassword: "PortalPassword789!" }, forcedLogin.body.token);
+  assert.equal(completedPassword.status, 200);
+  const clientLogin = await call("/auth/login", { email: portalEmail, password: "PortalPassword789!" });
+  assert.equal(clientLogin.status, 200);
+  const clientRequests = await call("/sales/requests?page=1&pageSize=20", undefined, clientLogin.body.token);
+  assert.equal(clientRequests.status, 200);
+  const secondCustomer = await call("/customers", { name: "Other Client" }, token);
+  assert.equal((await call(`/customers/${secondCustomer.body.data.id}/ledger`, undefined, clientLogin.body.token)).status, 403, "client accounts cannot read other client ledgers");
+  assert.equal((await call(`/customers/${customer.body.data.id}/ledger`, undefined, clientLogin.body.token)).status, 200, "client accounts can read their own ledger");
+  assert.equal((await call("/sales/my/deliveries?page=1&pageSize=20", undefined, clientLogin.body.token)).status, 200);
+  assert.equal((await call("/my/payments?page=1&pageSize=20", undefined, clientLogin.body.token)).status, 200);
 
   const bill = await call("/supplier-bills", {
     supplierId: customerless(supplier.body.data.id),

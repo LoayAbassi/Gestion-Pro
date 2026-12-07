@@ -8,6 +8,20 @@ import { routeParam } from "../lib/route-param.js";
 import { invalidPage, parsePageParams, sendPaginated } from "../lib/pagination.js";
 
 const router = Router();
+
+router.get("/my/payments", async (request, response) => {
+  const user = getAuthUser(request);
+  if (!user.customerId) { response.status(403).json({ error: { code: "CUSTOMER_REQUIRED", message: "This account is not linked to a client" } }); return; }
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
+  const where = { customerId: user.customerId, ...(page.q ? { OR: [{ method: { contains: page.q } }, { reference: { contains: page.q } }] } : {}) };
+  const [data, total] = await Promise.all([
+    prisma.clientPayment.findMany({ where, select: { id: true, amountMinor: true, method: true, reference: true, reversedAt: true, createdAt: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: page.skip, take: page.pageSize }),
+    prisma.clientPayment.count({ where }),
+  ]);
+  sendPaginated(response, toJsonSafe(data), total, page);
+});
+
 router.use(requireAdmin);
 
 router.get("/clients/:id/payments", async (request, response) => {

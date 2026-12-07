@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { createRequestSchema, reviewRequestSchema } from "@gestionpro/shared";
 import { prisma } from "../db.js";
-import { getAuthUser, requireAdmin } from "../middleware/auth.js";
+import { getAuthUser, requireAdmin, requirePermission } from "../middleware/auth.js";
 import { writeAudit } from "../lib/audit.js";
 import { moneyToMinor, multiplyQuantityByUnitPrice, newReference, quantityToMilli, toJsonSafe } from "../lib/values.js";
 import { routeParam } from "../lib/route-param.js";
@@ -13,14 +13,16 @@ router.get("/requests", async (request, response) => {
   const page = parsePageParams(request);
   if (!page) { invalidPage(response); return; }
   const user = getAuthUser(request);
+  const isEmployee = user.roles.includes("ADMIN") || user.roles.includes("STAFF");
   const includeDeleted = user.roles.includes("ADMIN") && request.query.includeDeleted === "true";
-  const baseWhere = user.roles.includes("ADMIN") ? (includeDeleted ? {} : { deletedAt: null }) : { customerId: user.customerId ?? "", deletedAt: null };
+  const baseWhere = isEmployee ? (includeDeleted ? {} : { deletedAt: null }) : { customerId: user.customerId ?? "", deletedAt: null };
   const where = { ...baseWhere, ...(page.q ? { OR: [{ reference: { contains: page.q } }, { status: { contains: page.q } }, { customer: { name: { contains: page.q } } }] } : {}) };
   const [data, total] = await Promise.all([
     prisma.salesRequest.findMany({ where, include: { customer: true, lines: { include: { product: true } }, delivery: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: page.skip, take: page.pageSize }),
     prisma.salesRequest.count({ where }),
   ]);
-  sendPaginated(response, toJsonSafe(data), total, page);
+  const safeData = isEmployee ? data : data.map(toClientRequest);
+  sendPaginated(response, toJsonSafe(safeData), total, page);
 });
 
 router.post("/requests", async (request, response) => {
@@ -31,7 +33,8 @@ router.post("/requests", async (request, response) => {
     return;
   }
   const isAdmin = user.roles.includes("ADMIN");
-  const customerId = isAdmin ? parsed.data.customerId : user.customerId;
+  const canManageSales = isAdmin || user.roles.includes("STAFF");
+  const customerId = canManageSales ? parsed.data.customerId : user.customerId;
   if (!customerId) {
     response.status(400).json({ error: { code: "CUSTOMER_REQUIRED", message: "Your account is not linked to a customer" } });
     return;
@@ -60,16 +63,16 @@ router.post("/requests", async (request, response) => {
         const product = productById.get(line.productId)!;
         const quantityMilli = quantityToMilli(line.quantity);
         if (quantityMilli <= 0n) throw new Error("Quantity must be greater than zero");
-        return { productId: product.id, quantityMilli, unitPriceMinor: isAdmin ? moneyToMinor(line.unitPrice) : product.salePriceMinor };
+        return { productId: product.id, quantityMilli, unitPriceMinor: canManageSales ? moneyToMinor(line.unitPrice) : product.salePriceMinor };
       }) },
     },
     include: { customer: true, lines: { include: { product: true } } },
   });
   await writeAudit(prisma.auditEvent, user.id, "CREATE", "SalesRequest", created.id, undefined, created, request.ip);
-  response.status(201).json({ data: toJsonSafe(created) });
+  response.status(201).json({ data: toJsonSafe(canManageSales ? created : toClientRequest(created)) });
 });
 
-router.patch("/requests/:id/review", requireAdmin, async (request, response) => {
+router.patch("/requests/:id/review", requirePermission("sales:write"), async (request, response) => {
   const parsed = reviewRequestSchema.safeParse(request.body);
   if (!parsed.success) {
     response.status(400).json({ error: { code: "VALIDATION_ERROR", message: "Check reviewed order fields", details: parsed.error.flatten() } });
@@ -110,7 +113,7 @@ router.patch("/requests/:id/review", requireAdmin, async (request, response) => 
   response.json({ data: toJsonSafe(after) });
 });
 
-router.post("/requests/:id/confirm", requireAdmin, async (request, response) => {
+router.post("/requests/:id/confirm", requirePermission("sales:write"), async (request, response) => {
   const actor = getAuthUser(request);
   try {
     const delivery = await prisma.$transaction(async (tx) => {
@@ -213,7 +216,7 @@ router.post("/deliveries/:id/reverse", requireAdmin, async (request, response) =
   }
 });
 
-router.get("/deliveries", requireAdmin, async (request, response) => {
+router.get("/deliveries", requirePermission("sales:read"), async (request, response) => {
   const page = parsePageParams(request);
   if (!page) { invalidPage(response); return; }
   const where = page.q ? { OR: [{ reference: { contains: page.q } }, { status: { contains: page.q } }, { customer: { name: { contains: page.q } } }] } : {};
@@ -222,6 +225,19 @@ router.get("/deliveries", requireAdmin, async (request, response) => {
     prisma.salesDelivery.count({ where }),
   ]);
   sendPaginated(response, toJsonSafe(data), total, page);
+});
+
+router.get("/my/deliveries", async (request, response) => {
+  const user = getAuthUser(request);
+  if (!user.customerId) { response.status(403).json({ error: { code: "CUSTOMER_REQUIRED", message: "This account is not linked to a client" } }); return; }
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
+  const where = { customerId: user.customerId, ...(page.q ? { OR: [{ reference: { contains: page.q } }, { status: { contains: page.q } }] } : {}) };
+  const [deliveries, total] = await Promise.all([
+    prisma.salesDelivery.findMany({ where, select: { id: true, reference: true, status: true, subtotalMinor: true, createdAt: true, lines: { select: { id: true, productNameSnapshot: true, skuSnapshot: true, quantityMilli: true, unitPriceMinor: true, saleAmountMinor: true } } }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: page.skip, take: page.pageSize }),
+    prisma.salesDelivery.count({ where }),
+  ]);
+  sendPaginated(response, toJsonSafe(deliveries), total, page);
 });
 
 router.delete("/requests/:id", async (request, response) => {
@@ -258,6 +274,16 @@ router.post("/requests/:id/restore", requireAdmin, async (request, response) => 
 
 class DomainError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
+}
+
+function toClientRequest<T extends { id: string; reference: string; status: string; customer?: { id: string; name: string }; customerId: string; createdAt: Date; adminNote?: string | null; lines: Array<{ product?: { id: string; sku: string; name: string; unit: string; salePriceMinor: bigint }; [key: string]: unknown }>; delivery?: { id: string; reference: string; status: string; subtotalMinor: bigint; createdAt: Date } | null; [key: string]: unknown }>(request: T) {
+  const { adminNote: _adminNote, reviewedById: _reviewedById, reviewedAt: _reviewedAt, ...safeRequest } = request;
+  return {
+    ...safeRequest,
+    ...(request.customer ? { customer: { id: request.customer.id, name: request.customer.name } } : {}),
+    lines: request.lines.map(({ product, ...line }) => ({ ...line, ...(product ? { product: { id: product.id, sku: product.sku, name: product.name, unit: product.unit, salePriceMinor: product.salePriceMinor } } : {}) })),
+    delivery: request.delivery ? { id: request.delivery.id, reference: request.delivery.reference, status: request.delivery.status, subtotalMinor: request.delivery.subtotalMinor, createdAt: request.delivery.createdAt } : null,
+  };
 }
 
 export default router;
