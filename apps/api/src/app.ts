@@ -1,0 +1,38 @@
+import "dotenv/config";
+import cors from "cors";
+import express, { type ErrorRequestHandler } from "express";
+import authRoutes from "./routes/auth.js";
+import catalogRoutes from "./routes/catalog.js";
+import partiesRoutes from "./routes/parties.js";
+import salesRoutes from "./routes/sales.js";
+import purchasingRoutes from "./routes/purchasing.js";
+import inventoryRoutes from "./routes/inventory.js";
+import financeRoutes from "./routes/finance.js";
+import adminRoutes from "./routes/admin.js";
+import { authenticate } from "./middleware/auth.js";
+
+export const app = express();
+const webOrigin = process.env.WEB_ORIGIN ?? "http://localhost:3000";
+
+app.disable("x-powered-by");
+app.use(cors({ origin: [webOrigin, "http://127.0.0.1:3000"], methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"], allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key"] }));
+app.use(express.json({ limit: "1mb" }));
+app.get("/api/v1/health", (_request, response) => response.json({ status: "ok" }));
+app.use("/api/v1/auth", authRoutes);
+app.use("/api/v1", authenticate);
+app.use("/api/v1", catalogRoutes);
+app.use("/api/v1", partiesRoutes);
+app.use("/api/v1/sales", salesRoutes);
+app.use("/api/v1", purchasingRoutes);
+app.use("/api/v1/inventory", inventoryRoutes);
+app.use("/api/v1", financeRoutes);
+app.use("/api/v1", adminRoutes);
+
+app.use((_request, response) => response.status(404).json({ error: { code: "NOT_FOUND", message: "API endpoint not found" } }));
+
+const errorHandler: ErrorRequestHandler = (error: unknown, _request, response, _next) => {
+  console.error(error);
+  if (response.headersSent) return;
+  response.status(500).json({ error: { code: "INTERNAL_ERROR", message: "An unexpected server error occurred" } });
+};
+app.use(errorHandler);

@@ -7,9 +7,15 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@gestionpro/shared": "workspace:*",
     "next": "^16.5.0",
     "react": "^19.2.0",
-    "react-dom": "^19.2.0"
+    "react-dom": "^19.2.0",
+    "react-hook-form": "^7.62.0",
+    "@hookform/resolvers": "^5.2.2",
+    "recharts": "^3.2.1",
+    "lucide-react": "^0.468.0",
+    "zod": "^4.1.0"
   },
   "devDependencies": {
     "@types/node": "^22.19.0",

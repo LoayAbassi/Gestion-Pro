@@ -7,9 +7,12 @@
   },
   "scripts": {
     "dev:web": "pnpm --filter @gestionpro/web dev",
-    "dev:api": "pnpm --filter @gestionpro/api dev",
+    "dev:api": "pnpm --filter @gestionpro/shared build && pnpm --filter @gestionpro/api dev",
+    "db:migrate": "pnpm --filter @gestionpro/api db:migrate",
+    "db:seed": "pnpm --filter @gestionpro/api db:seed",
+    "test": "pnpm --filter @gestionpro/api test",
     "build": "pnpm -r build",
-    "typecheck": "pnpm -r typecheck"
+    "typecheck": "pnpm --filter @gestionpro/shared build && pnpm -r typecheck"
   },
   "devDependencies": {
     "typescript": "^5.9.3"

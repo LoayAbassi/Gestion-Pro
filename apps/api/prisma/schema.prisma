@@ -1,0 +1,391 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String     @id @default(cuid())
+  name         String
+  email        String     @unique
+  passwordHash String
+  customerId   String?    @unique
+  customer     Customer?  @relation(fields: [customerId], references: [id])
+  roles        UserRole[]
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+  deletedAt    DateTime?
+  deletedById  String?
+  auditEvents  AuditEvent[]
+  requests     SalesRequest[] @relation("RequestCreator")
+  reviews      SalesRequest[] @relation("RequestReviewer")
+  deliveries   SalesDelivery[]
+  bills        SupplierBill[]
+  costUpdates  AverageCostEvent[]
+}
+
+model Role {
+  id          String           @id @default(cuid())
+  name        String           @unique
+  userRoles   UserRole[]
+  permissions RolePermission[]
+}
+
+model Permission {
+  id    String           @id @default(cuid())
+  key   String           @unique
+  roles RolePermission[]
+}
+
+model UserRole {
+  userId String
+  roleId String
+  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role   Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([userId, roleId])
+  @@index([roleId])
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@index([permissionId])
+}
+
+model Customer {
+  id          String               @id @default(cuid())
+  name        String
+  email       String?
+  phone       String?
+  address     String?
+  openingBalanceMinor BigInt @default(0)
+  ledgerBalanceMinor  BigInt @default(0)
+  user        User?
+  requests    SalesRequest[]
+  deliveries  SalesDelivery[]
+  payments    ClientPayment[]
+  ledger      ClientLedgerEntry[]
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
+  deletedAt   DateTime?
+  deletedById String?
+
+  @@index([name])
+  @@index([deletedAt])
+}
+
+model Supplier {
+  id          String                @id @default(cuid())
+  name        String
+  email       String?
+  phone       String?
+  address     String?
+  openingBalanceMinor BigInt @default(0)
+  ledgerBalanceMinor  BigInt @default(0)
+  bills       SupplierBill[]
+  payments    SupplierPayment[]
+  ledger      SupplierLedgerEntry[]
+  createdAt   DateTime              @default(now())
+  updatedAt   DateTime              @updatedAt
+  deletedAt   DateTime?
+  deletedById String?
+
+  @@index([name])
+  @@index([deletedAt])
+}
+
+model Product {
+  id                       String             @id @default(cuid())
+  sku                      String             @unique
+  name                     String
+  description              String?
+  unit                     String             @default("unit")
+  salePriceMinor           BigInt             @default(0)
+  averageCostMinor         BigInt             @default(0)
+  averageCostUpdatedAt     DateTime?
+  stockQuantityMilli       BigInt             @default(0)
+  requestLines             SalesRequestLine[]
+  deliveryLines            SalesDeliveryLine[]
+  supplierBillLines        SupplierBillLine[]
+  movements                InventoryMovement[]
+  costEvents               AverageCostEvent[]
+  createdAt                DateTime           @default(now())
+  updatedAt                DateTime           @updatedAt
+  deletedAt                DateTime?
+  deletedById              String?
+
+  @@index([name])
+  @@index([deletedAt])
+}
+
+model SalesRequest {
+  id                String             @id @default(cuid())
+  reference         String             @unique
+  customerId        String
+  customer          Customer           @relation(fields: [customerId], references: [id])
+  createdById       String
+  createdBy         User               @relation("RequestCreator", fields: [createdById], references: [id])
+  reviewedById      String?
+  reviewedBy        User?              @relation("RequestReviewer", fields: [reviewedById], references: [id])
+  status            String             @default("PENDING")
+  adminNote         String?
+  version           Int                @default(1)
+  lines             SalesRequestLine[]
+  delivery          SalesDelivery?
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+  reviewedAt        DateTime?
+  deletedAt         DateTime?
+  deletedById       String?
+
+  @@index([customerId, status])
+  @@index([createdAt])
+  @@index([deletedAt])
+}
+
+model SalesRequestLine {
+  id                   String       @id @default(cuid())
+  requestId            String
+  request              SalesRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  productId            String
+  product              Product      @relation(fields: [productId], references: [id])
+  quantityMilli        BigInt
+  unitPriceMinor       BigInt
+  createdAt            DateTime     @default(now())
+
+  @@index([requestId])
+  @@index([productId])
+}
+
+model SalesDelivery {
+  id                String             @id @default(cuid())
+  reference         String             @unique
+  requestId         String             @unique
+  request           SalesRequest       @relation(fields: [requestId], references: [id])
+  customerId        String
+  customer          Customer           @relation(fields: [customerId], references: [id])
+  confirmedById     String
+  confirmedBy       User               @relation(fields: [confirmedById], references: [id])
+  status            String             @default("CONFIRMED")
+  currency          String             @default("EUR")
+  subtotalMinor     BigInt
+  reversedAt        DateTime?
+  reversedById      String?
+  reversalReason    String?
+  lines             SalesDeliveryLine[]
+  createdAt         DateTime           @default(now())
+
+  @@index([customerId, createdAt])
+  @@index([status])
+}
+
+model SalesDeliveryLine {
+  id                   String       @id @default(cuid())
+  deliveryId           String
+  delivery             SalesDelivery @relation(fields: [deliveryId], references: [id], onDelete: Cascade)
+  productId            String
+  product              Product      @relation(fields: [productId], references: [id])
+  productNameSnapshot  String
+  skuSnapshot          String
+  quantityMilli        BigInt
+  unitPriceMinor       BigInt
+  saleAmountMinor      BigInt
+  averageCostMinor     BigInt
+  costAmountMinor      BigInt
+
+  @@index([deliveryId])
+  @@index([productId])
+}
+
+model SupplierBill {
+  id                String             @id @default(cuid())
+  reference         String             @unique
+  supplierId        String
+  supplier          Supplier           @relation(fields: [supplierId], references: [id])
+  createdById       String
+  createdBy         User               @relation(fields: [createdById], references: [id])
+  status            String             @default("DRAFT")
+  supplierReference String?
+  currency          String             @default("EUR")
+  totalMinor        BigInt             @default(0)
+  lines             SupplierBillLine[]
+  validatedAt       DateTime?
+  reversedAt        DateTime?
+  reversedById      String?
+  reversalReason    String?
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+  deletedAt         DateTime?
+  deletedById       String?
+
+  @@index([supplierId, status])
+  @@index([createdAt])
+  @@index([deletedAt])
+}
+
+model SupplierBillLine {
+  id             String       @id @default(cuid())
+  billId         String
+  bill           SupplierBill @relation(fields: [billId], references: [id], onDelete: Cascade)
+  productId      String
+  product        Product      @relation(fields: [productId], references: [id])
+  quantityMilli  BigInt
+  unitCostMinor  BigInt
+  lineTotalMinor BigInt
+
+  @@index([billId])
+  @@index([productId])
+}
+
+model ClientLedgerEntry {
+  id                String   @id @default(cuid())
+  customerId        String
+  customer          Customer @relation(fields: [customerId], references: [id])
+  entryType         String
+  description       String
+  amountMinor       BigInt
+  runningBalanceMinor BigInt
+  sourceType        String?
+  sourceId          String?
+  reversalOfId      String?  @unique
+  createdAt         DateTime @default(now())
+
+  @@index([customerId, createdAt])
+  @@index([sourceType, sourceId])
+}
+
+model SupplierLedgerEntry {
+  id                  String   @id @default(cuid())
+  supplierId          String
+  supplier            Supplier @relation(fields: [supplierId], references: [id])
+  entryType           String
+  description         String
+  amountMinor         BigInt
+  runningBalanceMinor BigInt
+  sourceType          String?
+  sourceId            String?
+  reversalOfId        String?  @unique
+  createdAt           DateTime @default(now())
+
+  @@index([supplierId, createdAt])
+  @@index([sourceType, sourceId])
+}
+
+model ClientPayment {
+  id            String   @id @default(cuid())
+  customerId    String
+  customer      Customer @relation(fields: [customerId], references: [id])
+  ledgerEntryId String   @unique
+  amountMinor   BigInt
+  method        String
+  reference     String?
+  note          String?
+  reversedAt    DateTime?
+  reversedById  String?
+  reversalReason String?
+  createdAt     DateTime @default(now())
+}
+
+model SupplierPayment {
+  id            String   @id @default(cuid())
+  supplierId    String
+  supplier      Supplier @relation(fields: [supplierId], references: [id])
+  ledgerEntryId String   @unique
+  amountMinor   BigInt
+  method        String
+  reference     String?
+  note          String?
+  reversedAt    DateTime?
+  reversedById  String?
+  reversalReason String?
+  createdAt     DateTime @default(now())
+}
+
+model InventoryMovement {
+  id                   String   @id @default(cuid())
+  productId            String
+  product              Product  @relation(fields: [productId], references: [id])
+  movementType         String
+  quantityMilli        BigInt
+  balanceAfterMilli    BigInt
+  sourceType           String?
+  sourceId             String?
+  reversalOfId         String?  @unique
+  note                 String?
+  createdById          String
+  createdAt            DateTime @default(now())
+
+  @@index([productId, createdAt])
+  @@index([sourceType, sourceId])
+}
+
+model AverageCostEvent {
+  id                  String   @id @default(cuid())
+  productId           String
+  product             Product  @relation(fields: [productId], references: [id])
+  oldCostMinor        BigInt
+  newCostMinor        BigInt
+  totalQuantityMilli  BigInt
+  totalCostMinor      BigInt
+  createdById         String
+  createdBy           User     @relation(fields: [createdById], references: [id])
+  createdAt           DateTime @default(now())
+
+  @@index([productId, createdAt])
+}
+
+model ExpenseCategory {
+  id          String    @id @default(cuid())
+  name        String    @unique
+  expenses    Expense[]
+  createdAt   DateTime  @default(now())
+  deletedAt   DateTime?
+}
+
+model Expense {
+  id                String          @id @default(cuid())
+  reference         String          @unique
+  categoryId        String
+  category          ExpenseCategory @relation(fields: [categoryId], references: [id])
+  description       String
+  amountMinor       BigInt
+  currency          String          @default("EUR")
+  status            String          @default("POSTED")
+  incurredAt        DateTime        @default(now())
+  createdById       String
+  deletedAt         DateTime?
+  deletedById       String?
+  reversedAt        DateTime?
+  reversedById      String?
+  reversalReason    String?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  @@index([categoryId, incurredAt])
+  @@index([status, incurredAt])
+  @@index([deletedAt])
+}
+
+model AuditEvent {
+  id         String   @id @default(cuid())
+  actorId    String?
+  actor      User?    @relation(fields: [actorId], references: [id])
+  action     String
+  entityType String
+  entityId   String
+  beforeJson String?
+  afterJson  String?
+  ipAddress  String?
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, entityId, createdAt])
+  @@index([actorId, createdAt])
+}

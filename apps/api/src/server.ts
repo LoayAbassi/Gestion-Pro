@@ -1,13 +1,10 @@
-import express from "express";
+import "dotenv/config";
+import { app } from "./app.js";
+import { prisma } from "./db.js";
 
-const app = express();
 const port = Number(process.env.PORT ?? 4000);
+const server = app.listen(port, () => console.info(`GestionPro API listening at http://localhost:${port}`));
 
-app.use(express.json());
-app.get("/api/v1/health", (_request, response) => {
-  response.json({ status: "ok" });
-});
-
-app.listen(port, () => {
-  console.info(`GestionPro API listening on port ${port}`);
-});
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => server.close(() => void prisma.$disconnect()));
+}
