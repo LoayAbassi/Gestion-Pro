@@ -5,13 +5,17 @@ import { getAuthUser, requireAdmin } from "../middleware/auth.js";
 import { writeAudit } from "../lib/audit.js";
 import { moneyToMinor, newReference, toJsonSafe } from "../lib/values.js";
 import { routeParam } from "../lib/route-param.js";
+import { invalidPage, parsePageParams, sendPaginated } from "../lib/pagination.js";
 
 const router = Router();
 router.use(requireAdmin);
 
 router.get("/clients/:id/payments", async (request, response) => {
-  const data = await prisma.clientPayment.findMany({ where: { customerId: routeParam(request) }, orderBy: { createdAt: "desc" }, take: 500 });
-  response.json({ data: toJsonSafe(data) });
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
+  const where = { customerId: routeParam(request), ...(page.q ? { OR: [{ method: { contains: page.q } }, { reference: { contains: page.q } }, { note: { contains: page.q } }] } : {}) };
+  const [data, total] = await Promise.all([prisma.clientPayment.findMany({ where, orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: page.skip, take: page.pageSize }), prisma.clientPayment.count({ where })]);
+  sendPaginated(response, toJsonSafe(data), total, page);
 });
 router.post("/clients/:id/payments", async (request, response) => {
   const parsed = paymentSchema.safeParse(request.body);
@@ -85,8 +89,11 @@ router.post("/clients/:id/payments/:paymentId/reverse", async (request, response
 });
 
 router.get("/suppliers/:id/payments", async (request, response) => {
-  const data = await prisma.supplierPayment.findMany({ where: { supplierId: routeParam(request) }, orderBy: { createdAt: "desc" }, take: 500 });
-  response.json({ data: toJsonSafe(data) });
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
+  const where = { supplierId: routeParam(request), ...(page.q ? { OR: [{ method: { contains: page.q } }, { reference: { contains: page.q } }, { note: { contains: page.q } }] } : {}) };
+  const [data, total] = await Promise.all([prisma.supplierPayment.findMany({ where, orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: page.skip, take: page.pageSize }), prisma.supplierPayment.count({ where })]);
+  sendPaginated(response, toJsonSafe(data), total, page);
 });
 router.post("/suppliers/:id/payments", async (request, response) => {
   const parsed = paymentSchema.safeParse(request.body);
@@ -160,8 +167,11 @@ router.post("/suppliers/:id/payments/:paymentId/reverse", async (request, respon
 });
 
 router.get("/expense-categories", async (request, response) => {
-  const data = await prisma.expenseCategory.findMany({ where: request.query.includeDeleted === "true" ? {} : { deletedAt: null }, orderBy: { name: "asc" } });
-  response.json({ data });
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
+  const where = { ...(request.query.includeDeleted === "true" ? {} : { deletedAt: null }), ...(page.q ? { name: { contains: page.q } } : {}) };
+  const [data, total] = await Promise.all([prisma.expenseCategory.findMany({ where, orderBy: [{ name: "asc" }, { id: "asc" }], skip: page.skip, take: page.pageSize }), prisma.expenseCategory.count({ where })]);
+  sendPaginated(response, data, total, page);
 });
 router.post("/expense-categories", async (request, response) => {
   const name = typeof request.body?.name === "string" ? request.body.name.trim() : "";
@@ -210,8 +220,11 @@ router.post("/expense-categories/:id/restore", async (request, response) => {
 });
 
 router.get("/expenses", async (request, response) => {
-  const data = await prisma.expense.findMany({ where: request.query.includeDeleted === "true" ? {} : { deletedAt: null }, include: { category: true }, orderBy: { incurredAt: "desc" }, take: 500 });
-  response.json({ data: toJsonSafe(data) });
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
+  const where = { ...(request.query.includeDeleted === "true" ? {} : { deletedAt: null }), ...(page.q ? { OR: [{ reference: { contains: page.q } }, { description: { contains: page.q } }, { category: { name: { contains: page.q } } }] } : {}) };
+  const [data, total] = await Promise.all([prisma.expense.findMany({ where, include: { category: true }, orderBy: [{ incurredAt: "desc" }, { id: "desc" }], skip: page.skip, take: page.pageSize }), prisma.expense.count({ where })]);
+  sendPaginated(response, toJsonSafe(data), total, page);
 });
 router.post("/expenses", async (request, response) => {
   const parsed = expenseSchema.safeParse(request.body);

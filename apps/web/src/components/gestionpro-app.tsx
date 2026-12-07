@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
@@ -27,6 +27,7 @@ type Bill = { id: string; reference: string; status: string; supplier: Party; su
 type Expense = { id: string; reference: string; categoryId: string; description: string; amountMinor: string; incurredAt: string; status: string; deletedAt?: string | null; category: { name: string } };
 type ProfitReport = { from: string; to: string; monthly: { month: string; salesMinor: string; costMinor: string; profitMinor: string }[]; totals: { salesMinor: string; costMinor: string; profitMinor: string }; expensesMinor: string; netProfitMinor: string; inventoryValueMinor: string; deliveryCount: number };
 type LedgerEntry = { id: string; entryType: string; description: string; amountMinor: string; runningBalanceMinor: string; createdAt: string; sourceId?: string | null };
+type PageMeta = { page: number; pageSize: 20 | 50 | 100; total: number; totalPages: number };
 type NavKey = "overview" | "requests" | "deliveries" | "products" | "inventory" | "customers" | "suppliers" | "bills" | "client-accounts" | "supplier-accounts" | "expenses" | "reports" | "team" | "audit" | "profile";
 
 const navigation: { key: NavKey; label: string; icon: typeof LayoutDashboard; adminOnly?: boolean; section: string }[] = [
@@ -74,13 +75,26 @@ export default function GestionProApp() {
   const [notice, setNotice] = useState<{ kind: "success" | "error"; text: string } | null>(null);
   const [modal, setModal] = useState<{ mode: FormMode; title: string; context?: Record<string, string>; editBill?: Bill; initialValues?: Record<string, string> } | null>(null);
   const [reviewing, setReviewing] = useState<SalesRequest | null>(null);
-  const [ledger, setLedger] = useState<{ kind: "customer" | "supplier"; party: Party; entries: LedgerEntry[]; balanceMinor: string } | null>(null);
+  const [ledger, setLedger] = useState<{ kind: "customer" | "supplier"; party: Party; entries: LedgerEntry[]; balanceMinor: string; meta: PageMeta } | null>(null);
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<20 | 50 | 100>(20);
+  const [pageMeta, setPageMeta] = useState<PageMeta | null>(null);
+  const [inventoryStockQuantity, setInventoryStockQuantity] = useState("0");
+  const viewRequestId = useRef(0);
   const [includeDeleted, setIncludeDeleted] = useState(false);
   const today = new Date().toISOString().slice(0, 10);
   const [reportPeriod, setReportPeriod] = useState({ from: `${new Date().getFullYear()}-01-01`, to: today });
   const [viewingBill, setViewingBill] = useState<Bill | null>(null);
   const isAdmin = Boolean(session?.user.roles.includes("ADMIN"));
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => { setPage(1); }, [debouncedSearch]);
 
   useEffect(() => {
     const saved = sessionStorage.getItem("gestionpro-session");
@@ -106,48 +120,79 @@ export default function GestionProApp() {
     if (session) void loadView(active, session.token);
     // Only fetch when the selected page changes or the session changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session, active, includeDeleted]);
+  }, [session, active, includeDeleted, page, pageSize, debouncedSearch]);
 
   async function loadView(view: NavKey, token = session?.token, period = reportPeriod) {
     if (!token) return;
+    const requestId = ++viewRequestId.current;
     setLoading(true);
     try {
-      const suffix = includeDeleted ? "?includeDeleted=true" : "";
+      const isPaged = isPaginatedView(view);
+      const params = new URLSearchParams();
+      if (includeDeleted && isAdmin) params.set("includeDeleted", "true");
+      if (isPaged) {
+        params.set("page", String(page));
+        params.set("pageSize", String(pageSize));
+        if (debouncedSearch) params.set("q", debouncedSearch);
+      }
+      const suffix = params.size ? `?${params}` : "";
+      async function list<T>(path: string) {
+        const response = await api<{ data: T[]; meta: PageMeta }>(path, token!);
+        if (requestId === viewRequestId.current) {
+          setPageMeta(response.meta);
+          const lastPage = Math.max(1, response.meta.totalPages);
+          if (response.meta.page > lastPage) setPage(lastPage);
+        }
+        return response.data;
+      }
       let result: unknown;
       switch (view) {
         case "overview": result = (await api<{ data: unknown }>("/dashboard", token)).data; break;
-        case "requests": result = (await api<{ data: SalesRequest[] }>(`/sales/requests${suffix}`, token)).data; break;
-        case "deliveries": result = (await api<{ data: Delivery[] }>("/sales/deliveries", token)).data; break;
-        case "products": result = (await api<{ data: Product[] }>(`/products${suffix}`, token)).data; break;
+        case "requests": result = await list<SalesRequest>(`/sales/requests${suffix}`); break;
+        case "deliveries": result = await list<Delivery>(`/sales/deliveries${suffix}`); break;
+        case "products": result = await list<Product>(`/products${suffix}`); break;
         case "inventory": {
-          const response = await api<{ data: (Product & { quantityMilli?: string })[] }>("/inventory/balance", token);
+          const response = await api<{ data: (Product & { quantityMilli?: string })[]; meta: PageMeta; summary: { stockQuantityMilli: string } }>(`/inventory/balance${suffix}`, token);
+          if (requestId === viewRequestId.current) {
+            setPageMeta(response.meta);
+            setInventoryStockQuantity(response.summary.stockQuantityMilli);
+            const lastPage = Math.max(1, response.meta.totalPages);
+            if (response.meta.page > lastPage) setPage(lastPage);
+          }
           result = response.data.map((row) => ({ ...row, stockQuantityMilli: row.stockQuantityMilli ?? row.quantityMilli ?? "0" }));
           break;
         }
         case "customers":
-        case "client-accounts": result = (await api<{ data: Party[] }>(`/customers${suffix}`, token)).data; break;
+        case "client-accounts": result = await list<Party>(`/customers${suffix}`); break;
         case "suppliers":
-        case "supplier-accounts": result = (await api<{ data: Party[] }>(`/suppliers${suffix}`, token)).data; break;
-        case "bills": result = (await api<{ data: Bill[] }>(`/supplier-bills${suffix}`, token)).data; break;
+        case "supplier-accounts": result = await list<Party>(`/suppliers${suffix}`); break;
+        case "bills": result = await list<Bill>(`/supplier-bills${suffix}`); break;
         case "expenses": {
           const [expenses, categories] = await Promise.all([
-            api<{ data: Expense[] }>(`/expenses${suffix}`, token),
-            api<{ data: { id: string; name: string }[] }>(`/expense-categories${includeDeleted ? "?includeDeleted=true" : ""}`, token),
+            api<{ data: Expense[]; meta: PageMeta }>(`/expenses${suffix}`, token),
+            api<{ data: { id: string; name: string; deletedAt?: string | null }[] }>(`/expense-categories?${new URLSearchParams({ page: "1", pageSize: "100", ...(includeDeleted ? { includeDeleted: "true" } : {}) })}`, token),
           ]);
+          if (requestId === viewRequestId.current) {
+            setPageMeta(expenses.meta);
+            const lastPage = Math.max(1, expenses.meta.totalPages);
+            if (expenses.meta.page > lastPage) setPage(lastPage);
+          }
           result = { expenses: expenses.data, categories: categories.data };
           break;
         }
         case "reports": result = (await api<{ data: unknown }>(`/reports/profit?${new URLSearchParams(period)}`, token)).data; break;
-        case "audit": result = (await api<{ data: unknown[]; total: number }>("/audit-events", token)).data; break;
-        case "team": result = (await api<{ data: unknown[] }>("/users", token)).data; break;
+        case "audit": result = await list<unknown>(`/audit-events${suffix}`); break;
+        case "team": result = await list<unknown>(`/users${suffix}`); break;
         case "profile": result = (await api<{ user: User & { address: string | null } }>("/auth/me", token)).user; break;
       }
-      setCache((current) => ({ ...current, [view]: result }));
-      setNotice(null);
+      if (requestId === viewRequestId.current) {
+        setCache((current) => ({ ...current, [view]: result }));
+        setNotice(null);
+      }
     } catch (error) {
-      setNotice({ kind: "error", text: messageOf(error) });
+      if (requestId === viewRequestId.current) setNotice({ kind: "error", text: messageOf(error) });
     } finally {
-      setLoading(false);
+      if (requestId === viewRequestId.current) setLoading(false);
     }
   }
 
@@ -163,7 +208,17 @@ export default function GestionProApp() {
     for (const path of paths) {
       const key = path === "/products" ? "products" : path === "/customers" ? "customers" : path === "/suppliers" ? "suppliers" : path === "/expense-categories" ? "categories" : "";
       if (!key) continue;
-      try { next[key] = (await api<{ data: unknown[] }>(path, session.token)).data; }
+      try {
+        const params = new URLSearchParams({ page: "1", pageSize: "100" });
+        const firstPage = await api<{ data: unknown[]; meta: PageMeta }>(`${path}?${params}`, session.token);
+        const options = [...firstPage.data];
+        for (let currentPage = 2; currentPage <= firstPage.meta.totalPages; currentPage += 1) {
+          params.set("page", String(currentPage));
+          const nextPage = await api<{ data: unknown[] }>(`${path}?${params}`, session.token);
+          options.push(...nextPage.data);
+        }
+        next[key] = options;
+      }
       catch (error) { loaded = false; next[key] = []; setNotice({ kind: "error", text: messageOf(error) }); }
     }
     setCache((current) => ({ ...current, ...next }));
@@ -213,8 +268,18 @@ export default function GestionProApp() {
   async function openLedger(kind: "customer" | "supplier", party: Party) {
     if (!session) return;
     try {
-      const result = await api<{ data: LedgerEntry[]; balanceMinor: string }>(`/${kind === "customer" ? "customers" : "suppliers"}/${party.id}/ledger`, session.token);
-      setLedger({ kind, party, entries: result.data, balanceMinor: result.balanceMinor });
+      const params = new URLSearchParams({ page: "1", pageSize: "20" });
+      const result = await api<{ data: LedgerEntry[]; balanceMinor: string; meta: PageMeta }>(`/${kind === "customer" ? "customers" : "suppliers"}/${party.id}/ledger?${params}`, session.token);
+      setLedger({ kind, party, entries: result.data, balanceMinor: result.balanceMinor, meta: result.meta });
+    } catch (error) { setNotice({ kind: "error", text: messageOf(error) }); }
+  }
+
+  async function changeLedgerPage(nextPage: number, nextPageSize: 20 | 50 | 100) {
+    if (!session || !ledger) return;
+    const params = new URLSearchParams({ page: String(nextPage), pageSize: String(nextPageSize) });
+    try {
+      const result = await api<{ data: LedgerEntry[]; balanceMinor: string; meta: PageMeta }>(`/${ledger.kind === "customer" ? "customers" : "suppliers"}/${ledger.party.id}/ledger?${params}`, session.token);
+      setLedger({ ...ledger, entries: result.data, balanceMinor: result.balanceMinor, meta: result.meta });
     } catch (error) { setNotice({ kind: "error", text: messageOf(error) }); }
   }
 
@@ -267,6 +332,7 @@ export default function GestionProApp() {
   }
 
   function signOut() {
+    viewRequestId.current += 1;
     sessionStorage.removeItem("gestionpro-session");
     setSession(null);
     setCache({});
@@ -292,7 +358,7 @@ export default function GestionProApp() {
               <span className="nav-heading">{section}</span>
               {visibleNavigation.filter((item) => item.section === section).map((item) => {
                 const Icon = item.icon;
-                return <button key={item.key} className={`nav-item ${active === item.key ? "selected" : ""}`} onClick={() => { setActive(item.key); setSearch(""); setIncludeDeleted(false); }}><Icon size={17} strokeWidth={1.8} /><span>{item.label}</span>{item.key === "requests" && active !== "requests" ? null : null}</button>;
+                return <button key={item.key} className={`nav-item ${active === item.key ? "selected" : ""}`} onClick={() => { setActive(item.key); setSearch(""); setDebouncedSearch(""); setPage(1); setPageMeta(null); setIncludeDeleted(false); }}><Icon size={17} strokeWidth={1.8} /><span>{item.label}</span>{item.key === "requests" && active !== "requests" ? null : null}</button>;
               })}
             </div>
           ))}
@@ -301,13 +367,13 @@ export default function GestionProApp() {
       </aside>
 
       <main className="main-area">
-        <header className="topbar"><div className="breadcrumb"><span>GestionPro</span><span className="crumb-separator">/</span><b>{currentTitle[0]}</b></div><div className="topbar-actions"><label className="global-search"><Search size={15} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Rechercher dans cette page" /><kbd> -  K</kbd></label><div className="topbar-divider" /><button className="icon-button notification-button" aria-label="Activite"><Activity size={18} /><i /></button><div className="top-avatar">{session.user.name.slice(0, 1).toUpperCase()}</div></div></header>
+        <header className="topbar"><div className="breadcrumb"><span>GestionPro</span><span className="crumb-separator">/</span><b>{currentTitle[0]}</b></div><div className="topbar-actions"><label className="global-search"><Search size={15} /><input value={search} maxLength={200} onChange={(event) => setSearch(event.target.value)} placeholder="Rechercher dans cette page" /><kbd> -  K</kbd></label><div className="topbar-divider" /><button className="icon-button notification-button" aria-label="Activite"><Activity size={18} /><i /></button><div className="top-avatar">{session.user.name.slice(0, 1).toUpperCase()}</div></div></header>
 
         <div className="page-content">
-          <div className="page-heading"><div><div className="eyebrow">{active === "overview" ? "VUE D'ENSEMBLE" : currentTitle[0].toUpperCase()}</div><h1>{currentTitle[0]}</h1><p>{currentTitle[1]}</p></div><div className="heading-actions">{supportsArchive(active, isAdmin) && <label className="archive-toggle"><input type="checkbox" checked={includeDeleted} onChange={(event) => setIncludeDeleted(event.target.checked)} /><Archive size={14} /> Inclure les archives</label>}{handleCreate && <button className="primary-button" onClick={() => void openCreate()}><Plus size={17} />{createButton(active)}</button>}</div></div>
+          <div className="page-heading"><div><div className="eyebrow">{active === "overview" ? "VUE D'ENSEMBLE" : currentTitle[0].toUpperCase()}</div><h1>{currentTitle[0]}</h1><p>{currentTitle[1]}</p></div><div className="heading-actions">{supportsArchive(active, isAdmin) && <label className="archive-toggle"><input type="checkbox" checked={includeDeleted} onChange={(event) => { setIncludeDeleted(event.target.checked); setPage(1); }} /><Archive size={14} /> Inclure les archives</label>}{handleCreate && <button className="primary-button" onClick={() => void openCreate()}><Plus size={17} />{createButton(active)}</button>}</div></div>
           {notice && <div className={`notice ${notice.kind}`}><span>{notice.text}</span><button onClick={() => setNotice(null)} aria-label="Dismiss"><X size={15} /></button></div>}
           <div className="view-container">{loading && !cache[active] ? <div className="loading-panel"><span className="spinner" /> Chargement des donnees - </div> : <ViewContent
-            active={active} data={cache[active]} isAdmin={isAdmin} search={search}
+            active={active} data={cache[active]} isAdmin={isAdmin} search={debouncedSearch} pageMeta={pageMeta} inventoryStockQuantity={inventoryStockQuantity}
             onOpenCreate={openPreparedCreate}
             onAction={action} onReview={async (request) => { if (await ensureOptions(["/products"])) setReviewing(request); }} onOpenLedger={openLedger}
              onViewBill={setViewingBill} reportPeriod={reportPeriod} onApplyReportPeriod={applyReportPeriod}
@@ -321,7 +387,7 @@ export default function GestionProApp() {
             onRestore={(path) => void action(path, "POST", undefined, "Record restored")}
             onDelete={(path) => void action(path, "DELETE", undefined, "Record archived")}
             token={session.token} onReload={() => void loadView(active)}
-          />}</div>
+          />}{isPaginatedView(active) && pageMeta && <PaginationControls meta={pageMeta} onPage={setPage} onPageSize={(value) => { setPageSize(value); setPage(1); }} />}</div>
         </div>
       </main>
 
@@ -335,7 +401,7 @@ export default function GestionProApp() {
       />)}
       {reviewing && <ReviewDialog request={reviewing} token={session.token} products={(cache.products as Product[] | undefined) ?? []} onClose={() => setReviewing(null)} onSaved={() => { setReviewing(null); void loadView("requests"); setNotice({ kind: "success", text: "Request reviewed and updated" }); }} />}
       {viewingBill && <BillDetailsDialog bill={viewingBill} onClose={() => setViewingBill(null)} />}
-      {ledger && <LedgerDialog ledger={ledger} onClose={() => setLedger(null)} onPayment={() => setModal({ mode: ledger.kind === "customer" ? "client-payment" : "supplier-payment", title: ledger.kind === "customer" ? "Record client payment" : "Record supplier payment", context: { partyId: ledger.party.id } })} onReverse={(entry) => { const reason = window.prompt("Reason for reversing this payment:"); if (reason && entry.sourceId) void action(`/${ledger.kind === "customer" ? "clients" : "suppliers"}/${ledger.party.id}/payments/${entry.sourceId}/reverse`, "POST", { reason }, "Payment reversed in the running account"); }} />}
+      {ledger && <LedgerDialog ledger={ledger} onPageChange={changeLedgerPage} onClose={() => setLedger(null)} onPayment={() => setModal({ mode: ledger.kind === "customer" ? "client-payment" : "supplier-payment", title: ledger.kind === "customer" ? "Record client payment" : "Record supplier payment", context: { partyId: ledger.party.id } })} onReverse={(entry) => { const reason = window.prompt("Reason for reversing this payment:"); if (reason && entry.sourceId) void action(`/${ledger.kind === "customer" ? "clients" : "suppliers"}/${ledger.party.id}/payments/${entry.sourceId}/reverse`, "POST", { reason }, "Payment reversed in the running account"); }} />}
     </div>
   );
 }
@@ -504,8 +570,8 @@ function CreateModal({ mode, title, context, cache, initialValues, onClose, onSu
   return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="modal-card"><div className="modal-header"><div><span className="eyebrow">ACTION</span><h2>{title}</h2></div><button className="icon-button" onClick={onClose} aria-label="Fermer"><X size={18} /></button></div><form className="modal-form" onSubmit={form.handleSubmit(submit)}><div className="modal-fields">{fields.map((field) => <FormField key={field.name} label={field.label} required={field.required} hint={field.hint} error={form.formState.errors[field.name]?.message as string | undefined}>{field.type === "select" ? <select {...form.register(field.name)} required={field.required}><option value="">Selectionner...</option>{field.options?.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select> : <input {...form.register(field.name, field.name === "confirmPassword" ? { validate: (value) => !form.getValues("password") || value === form.getValues("password") || "Les mots de passe ne correspondent pas" } : {})} type={field.type ?? "text"} step={field.type === "number" ? "any" : undefined} placeholder={field.placeholder} required={field.required} />}</FormField>)}</div>{mode === "expense" && <button className="text-button" type="button" onClick={onCreateCategory}><Plus size={14} />Ajouter une categorie</button>}{(mode === "bill" || mode === "request") && <p className="inline-note">{mode === "bill" ? "La validation ajoute les quantites recues au stock, sans modifier le cout moyen." : "Votre demande sera examinee par un administrateur. Le stock n'est pas reserve."}</p>}{error && <div className="form-error">{error}</div>}<div className="modal-footer"><button className="secondary-button" type="button" onClick={onClose}>Annuler</button><button className="primary-button" disabled={form.formState.isSubmitting}>{form.formState.isSubmitting ? "Enregistrement..." : initialValues ? "Enregistrer les modifications" : "Enregistrer"}</button></div></form></section></div>;
 }
 
-function ViewContent({ active, data, isAdmin, search, onOpenCreate, onAction, onReview, onOpenLedger, onViewBill, reportPeriod, onApplyReportPeriod, onEditBill, onEditProduct, onEditParty, onEditExpense, onEditUser, onEditCategory, onRestore, onDelete, token, onReload, onSaveProfile }: {
-  active: NavKey; data: unknown; isAdmin: boolean; search: string; onOpenCreate: (mode: FormMode, title: string, context?: Record<string, string>) => void | Promise<void>;
+function ViewContent({ active, data, isAdmin, search, pageMeta, inventoryStockQuantity, onOpenCreate, onAction, onReview, onOpenLedger, onViewBill, reportPeriod, onApplyReportPeriod, onEditBill, onEditProduct, onEditParty, onEditExpense, onEditUser, onEditCategory, onRestore, onDelete, token, onReload, onSaveProfile }: {
+  active: NavKey; data: unknown; isAdmin: boolean; search: string; pageMeta: PageMeta | null; inventoryStockQuantity: string; onOpenCreate: (mode: FormMode, title: string, context?: Record<string, string>) => void | Promise<void>;
   onAction: (path: string, method: string, body?: unknown, success?: string) => void; onReview: (request: SalesRequest) => void;
   onOpenLedger: (kind: "customer" | "supplier", party: Party) => void; onEditBill: (bill: Bill) => void | Promise<void>;
   onViewBill: (bill: Bill) => void; reportPeriod: { from: string; to: string }; onApplyReportPeriod: (period: { from: string; to: string }) => void | Promise<void>;
@@ -519,22 +585,22 @@ function ViewContent({ active, data, isAdmin, search, onOpenCreate, onAction, on
   if (!data) return <EmptyState title="Nothing to show yet" message="Add your first records to get started." />;
   switch (active) {
     case "overview": return <Overview data={data as Record<string, unknown>} />;
-    case "products": return <ProductsView rows={filterRows(data as Product[], search, (row) => `${row.sku} ${row.name}`)} isAdmin={isAdmin} onEdit={onEditProduct} onRestore={onRestore} onDelete={onDelete} includeDeleted />;
-    case "requests": return <RequestsView rows={filterRows(data as SalesRequest[], search, (row) => `${row.reference} ${row.customer?.name ?? ""} ${row.status}`)} isAdmin={isAdmin} onReview={onReview} onConfirm={(id) => onAction(`/sales/requests/${id}/confirm`, "POST", undefined, "Delivery confirmed and stock updated")} onDelete={onDelete} onRestore={onRestore} />;
-    case "deliveries": return <DeliveriesView rows={filterRows(data as Delivery[], search, (row) => `${row.reference} ${row.customer?.name ?? ""}`)} onReverse={(id) => { const reason = window.prompt("Reason for reversing this delivery:"); if (reason) onAction(`/sales/deliveries/${id}/reverse`, "POST", { reason }, "Delivery reversed; stock and client ledger restored"); }} />;
-    case "inventory": return <InventoryView rows={filterRows(data as Product[], search, (row) => `${row.sku} ${row.name}`)} onCreate={() => onOpenCreate("adjustment", "Adjust stock")} token={token} onReload={onReload} onAction={onAction} />;
-    case "customers": return <PartiesView kind="customer" rows={filterRows(data as Party[], search, (row) => `${row.name} ${row.email ?? ""}`)} onOpenLedger={onOpenLedger} onEdit={onEditParty} onDelete={onDelete} onRestore={onRestore} />;
-    case "suppliers": return <PartiesView kind="supplier" rows={filterRows(data as Party[], search, (row) => `${row.name} ${row.email ?? ""}`)} onOpenLedger={onOpenLedger} onEdit={onEditParty} onDelete={onDelete} onRestore={onRestore} />;
-    case "client-accounts": return <PartiesView kind="customer" accounts rows={filterRows(data as Party[], search, (row) => `${row.name} ${row.email ?? ""}`)} onOpenLedger={onOpenLedger} onDelete={onDelete} onRestore={onRestore} />;
-    case "supplier-accounts": return <PartiesView kind="supplier" accounts rows={filterRows(data as Party[], search, (row) => `${row.name} ${row.email ?? ""}`)} onOpenLedger={onOpenLedger} onDelete={onDelete} onRestore={onRestore} />;
-    case "bills": return <BillsView rows={filterRows(data as Bill[], search, (row) => `${row.reference} ${row.supplier?.name ?? ""} ${row.status}`)} onAction={onAction} onView={onViewBill} onEdit={onEditBill} onDelete={onDelete} onRestore={onRestore} />;
+    case "products": return <ProductsView rows={data as Product[]} total={pageMeta?.total ?? 0} isAdmin={isAdmin} onEdit={onEditProduct} onRestore={onRestore} onDelete={onDelete} includeDeleted />;
+    case "requests": return <RequestsView rows={data as SalesRequest[]} isAdmin={isAdmin} onReview={onReview} onConfirm={(id) => onAction(`/sales/requests/${id}/confirm`, "POST", undefined, "Delivery confirmed and stock updated")} onDelete={onDelete} onRestore={onRestore} />;
+    case "deliveries": return <DeliveriesView rows={data as Delivery[]} onReverse={(id) => { const reason = window.prompt("Reason for reversing this delivery:"); if (reason) onAction(`/sales/deliveries/${id}/reverse`, "POST", { reason }, "Delivery reversed; stock and client ledger restored"); }} />;
+    case "inventory": return <InventoryView rows={data as Product[]} search={search} totalCount={pageMeta?.total ?? 0} totalStockQuantity={inventoryStockQuantity} onCreate={() => onOpenCreate("adjustment", "Adjust stock")} token={token} onReload={onReload} onAction={onAction} />;
+    case "customers": return <PartiesView kind="customer" rows={data as Party[]} onOpenLedger={onOpenLedger} onEdit={onEditParty} onDelete={onDelete} onRestore={onRestore} />;
+    case "suppliers": return <PartiesView kind="supplier" rows={data as Party[]} onOpenLedger={onOpenLedger} onEdit={onEditParty} onDelete={onDelete} onRestore={onRestore} />;
+    case "client-accounts": return <PartiesView kind="customer" accounts rows={data as Party[]} onOpenLedger={onOpenLedger} onDelete={onDelete} onRestore={onRestore} />;
+    case "supplier-accounts": return <PartiesView kind="supplier" accounts rows={data as Party[]} onOpenLedger={onOpenLedger} onDelete={onDelete} onRestore={onRestore} />;
+    case "bills": return <BillsView rows={data as Bill[]} onAction={onAction} onView={onViewBill} onEdit={onEditBill} onDelete={onDelete} onRestore={onRestore} />;
       case "expenses": {
       const payload = data as { expenses: Expense[]; categories: { id: string; name: string; deletedAt?: string | null }[] };
-      return <ExpensesView rows={filterRows(payload.expenses, search, (row) => `${row.reference} ${row.description} ${row.category?.name ?? ""}`)} categories={payload.categories} onAction={onAction} onEdit={(expense) => onEditExpense(expense)} onEditCategory={onEditCategory} onRestore={onRestore} onDelete={onDelete} onCreateCategory={() => onOpenCreate("category", "Ajouter une categorie")} />;
+      return <ExpensesView rows={payload.expenses} categories={payload.categories} onAction={onAction} onEdit={(expense) => onEditExpense(expense)} onEditCategory={onEditCategory} onRestore={onRestore} onDelete={onDelete} onCreateCategory={() => onOpenCreate("category", "Ajouter une categorie")} />;
     }
     case "reports": return <ReportsView data={data as ProfitReport} period={reportPeriod} onApply={onApplyReportPeriod} />;
-    case "team": return <TeamView rows={filterRows(data as { id: string; name: string; email: string; address?: string | null; customerId: string | null; customer?: Party; roles: { role: { name: string } }[]; deletedAt?: string | null }[], search, (row) => `${row.name} ${row.email} ${row.customer?.name ?? ""}`)} onEdit={onEditUser} onDelete={onDelete} onRestore={onRestore} />;
-    case "audit": return <AuditView rows={(data as { id: string; action: string; entityType: string; entityId: string; createdAt: string; actor?: { name: string; email: string } }[]).filter((row) => `${row.action} ${row.entityType} ${row.actor?.name ?? ""}`.toLowerCase().includes(search.toLowerCase()))} />;
+    case "team": return <TeamView rows={data as { id: string; name: string; email: string; address?: string | null; customerId: string | null; customer?: Party; roles: { role: { name: string } }[]; deletedAt?: string | null }[]} onEdit={onEditUser} onDelete={onDelete} onRestore={onRestore} />;
+    case "audit": return <AuditView rows={data as { id: string; action: string; entityType: string; entityId: string; createdAt: string; actor?: { name: string; email: string } }[]} />;
     case "profile": return <ProfileView user={data as User & { address: string | null }} onSave={onSaveProfile} />;
   }
 }
@@ -589,8 +655,8 @@ function Metric({ label, value, icon: Icon, tone, trend }: { label: string; valu
   return <div className="metric-card"><div className={`metric-icon ${tone}`}><Icon size={19} /></div><span className="metric-label">{label}</span><strong className="metric-value">{value}</strong>{trend && <span className="metric-trend">{trend}</span>}</div>;
 }
 
-function ProductsView({ rows, isAdmin, onEdit, onRestore, onDelete, includeDeleted }: { rows: Product[]; isAdmin: boolean; onEdit: (product: Product) => void; onRestore: (path: string) => void; onDelete: (path: string) => void; includeDeleted: boolean }) {
-  return <section className="panel"><PanelHeader title="Produits" subtitle={`${rows.length} références au catalogue`} /><div className="table-wrap"><table><thead><tr><th>Produit</th><th>Référence</th><th>Prix de vente</th><th>Prix d'achat courant</th><th>Coût moyen</th><th>En stock</th><th>État</th>{isAdmin && <th />}</tr></thead><tbody>{rows.map((product) => <tr key={product.id}><td><div className="primary-cell"><span className="product-token">{product.name.slice(0, 1)}</span><div><b>{product.name}</b>{product.description && <small>{product.description}</small>}</div></div></td><td><span className="code-text">{product.sku}</span></td><td className="amount-cell">{formatMinor(product.salePriceMinor)}</td><td className="amount-cell">{formatMinor(product.purchasePriceMinor ?? "0")}</td><td className="amount-cell">{formatMinor(product.averageCostMinor)}</td><td><span className={`quantity-pill ${BigInt(product.stockQuantityMilli ?? "0") <= 0n ? "danger" : ""}`}>{formatQuantity(product.stockQuantityMilli ?? "0")} {product.unit}</span></td><td><StatusPill status={product.deletedAt ? "DELETED" : "ACTIVE"} /></td>{isAdmin && <td><div className="row-actions">{!product.deletedAt && <button className="text-button" onClick={() => onEdit(product)}>Modifier</button>}<RowAction onClick={() => product.deletedAt ? onRestore(`/products/${product.id}/restore`) : onDelete(`/products/${product.id}`)} label={product.deletedAt ? "Restaurer" : "Archiver"} icon={product.deletedAt ? RotateCcw : Archive} /></div></td>}</tr>)}</tbody></table>{rows.length === 0 && <EmptyState title="Aucun produit" message="Ajoutez un produit pour commencer à gérer votre catalogue." />}</div></section>;
+function ProductsView({ rows, total, isAdmin, onEdit, onRestore, onDelete, includeDeleted }: { rows: Product[]; total: number; isAdmin: boolean; onEdit: (product: Product) => void; onRestore: (path: string) => void; onDelete: (path: string) => void; includeDeleted: boolean }) {
+  return <section className="panel"><PanelHeader title="Produits" subtitle={`${total} références au catalogue`} /><div className="table-wrap"><table><thead><tr><th>Produit</th><th>Référence</th><th>Prix de vente</th><th>Prix d'achat courant</th><th>Coût moyen</th><th>En stock</th><th>État</th>{isAdmin && <th />}</tr></thead><tbody>{rows.map((product) => <tr key={product.id}><td><div className="primary-cell"><span className="product-token">{product.name.slice(0, 1)}</span><div><b>{product.name}</b>{product.description && <small>{product.description}</small>}</div></div></td><td><span className="code-text">{product.sku}</span></td><td className="amount-cell">{formatMinor(product.salePriceMinor)}</td><td className="amount-cell">{formatMinor(product.purchasePriceMinor ?? "0")}</td><td className="amount-cell">{formatMinor(product.averageCostMinor)}</td><td><span className={`quantity-pill ${BigInt(product.stockQuantityMilli ?? "0") <= 0n ? "danger" : ""}`}>{formatQuantity(product.stockQuantityMilli ?? "0")} {product.unit}</span></td><td><StatusPill status={product.deletedAt ? "DELETED" : "ACTIVE"} /></td>{isAdmin && <td><div className="row-actions">{!product.deletedAt && <button className="text-button" onClick={() => onEdit(product)}>Modifier</button>}<RowAction onClick={() => product.deletedAt ? onRestore(`/products/${product.id}/restore`) : onDelete(`/products/${product.id}`)} label={product.deletedAt ? "Restaurer" : "Archiver"} icon={product.deletedAt ? RotateCcw : Archive} /></div></td>}</tr>)}</tbody></table>{rows.length === 0 && <EmptyState title="Aucun produit" message="Ajoutez un produit pour commencer à gérer votre catalogue." />}</div></section>;
 }
 
 function RequestsView({ rows, isAdmin, onReview, onConfirm, onDelete, onRestore }: { rows: SalesRequest[]; isAdmin: boolean; onReview: (request: SalesRequest) => void; onConfirm: (id: string) => void; onDelete: (path: string) => void; onRestore: (path: string) => void }) {
@@ -605,10 +671,27 @@ function DeliveriesView({ rows, onReverse }: { rows: Delivery[]; onReverse: (id:
   return <section className="panel"><PanelHeader title="Livraisons confirmees" subtitle="Chaque livraison conserve son historique de stock et de compte." /><div className="table-wrap"><table><thead><tr><th>Livraison</th><th>Client</th><th>Produits</th><th>Confirmation</th><th>Total vendu</th><th>Etat</th><th /></tr></thead><tbody>{rows.map((row) => <tr key={row.id}><td><b className="primary-text">{row.reference}</b><small className="sub-cell">Demande {row.requestId.slice(-7)}</small></td><td>{row.customer.name}</td><td>{row.lines.length} produit(s)</td><td>{dateLabel(row.createdAt)}</td><td className="amount-cell">{formatMinor(row.subtotalMinor)}</td><td><StatusPill status={row.status} /></td><td>{row.status === "CONFIRMED" && <button className="text-button danger-text" onClick={() => onReverse(row.id)}>Contrepasser</button>}</td></tr>)}</tbody></table>{rows.length === 0 && <EmptyState title="Aucune vente terminee" message="Les demandes confirmees apparaitront ici." />}</div></section>;
 }
 
-function InventoryView({ rows, onCreate, token, onReload, onAction }: { rows: Product[]; onCreate: () => void; token: string; onReload: () => void; onAction: (path: string, method: string, body?: unknown, success?: string) => void }) {
+function InventoryView({ rows, search, totalCount, totalStockQuantity, onCreate, token, onReload, onAction }: { rows: Product[]; search: string; totalCount: number; totalStockQuantity: string; onCreate: () => void; token: string; onReload: () => void; onAction: (path: string, method: string, body?: unknown, success?: string) => void }) {
   const [movements, setMovements] = useState<{ id: string; movementType: string; quantityMilli: string; balanceAfterMilli: string; createdAt: string; product: { sku: string; name: string; unit: string }; note: string | null }[]>([]);
-  useEffect(() => { void api<{ data: typeof movements }>("/inventory/movements", token).then((result) => setMovements(result.data)).catch(() => setMovements([])); }, [token, rows]);
-  return <><div className="inventory-summary"><div><span className="metric-label">Produits actifs</span><strong>{rows.length}</strong></div><div><span className="metric-label">Quantite totale en stock</span><strong>{formatQuantity(rows.reduce((sum, row) => sum + BigInt(row.stockQuantityMilli), 0n))}</strong></div><button className="primary-button" onClick={onCreate}><ArrowDownUp size={16} />Ajuster le stock</button></div><section className="panel"><PanelHeader title="Niveau de stock" subtitle="Entrepot unique - quantites avec trois decimales" /><div className="table-wrap"><table><thead><tr><th>Produit</th><th>Reference</th><th>Quantite disponible</th><th>Cout moyen</th></tr></thead><tbody>{rows.map((row) => <tr key={row.id}><td><b>{row.name}</b></td><td className="code-text">{row.sku}</td><td><span className={`quantity-pill ${BigInt(row.stockQuantityMilli) <= 0n ? "danger" : ""}`}>{formatQuantity(row.stockQuantityMilli)} {row.unit}</span></td><td>{formatMinor(row.averageCostMinor)}</td></tr>)}</tbody></table></div></section><section className="panel"><PanelHeader title="Mouvements recents" subtitle="Achats, livraisons confirmees, contrepassations et ajustements" action={<button className="text-button" onClick={onReload}>Actualiser</button>} /><div className="table-wrap"><table><thead><tr><th>Produit</th><th>Mouvement</th><th>Variation</th><th>Solde apres</th><th>Date</th><th>Note</th></tr></thead><tbody>{movements.slice(0, 30).map((row) => <tr key={row.id}><td><b>{row.product.name}</b><small className="sub-cell">{row.product.sku}</small></td><td><StatusPill status={row.movementType} /></td><td className={row.quantityMilli.startsWith("-") ? "negative-value" : "positive-value"}>{formatQuantity(row.quantityMilli)} {row.product.unit}</td><td>{formatQuantity(row.balanceAfterMilli)} {row.product.unit}</td><td>{dateLabel(row.createdAt)}</td><td className="muted-cell">{row.note ?? "-"}{row.movementType === "STOCK_ADJUSTMENT" && <button className="text-button danger-text" onClick={() => { const reason = window.prompt("Motif de la contrepassation de cet ajustement :"); if (reason) onAction(`/inventory/movements/${row.id}/reverse`, "POST", { reason }, "Ajustement de stock contrepassé"); }}>Contrepasser</button>}</td></tr>)}</tbody></table>{movements.length === 0 && <div className="table-empty">Aucun mouvement de stock.</div>}</div></section></>;
+  const [movementPage, setMovementPage] = useState(1);
+  const [movementPageSize, setMovementPageSize] = useState<20 | 50 | 100>(20);
+  const [movementMeta, setMovementMeta] = useState<PageMeta | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const movementRequestId = useRef(0);
+  useEffect(() => { setMovementPage(1); }, [search]);
+  useEffect(() => {
+    const requestId = ++movementRequestId.current;
+    const params = new URLSearchParams({ page: String(movementPage), pageSize: String(movementPageSize) });
+    if (search) params.set("q", search);
+    void api<{ data: typeof movements; meta: PageMeta }>("/inventory/movements?" + params.toString(), token)
+      .then((result) => { if (requestId === movementRequestId.current) { setMovements(result.data); setMovementMeta(result.meta); } })
+      .catch(() => { if (requestId === movementRequestId.current) { setMovements([]); setMovementMeta(null); } });
+  }, [token, movementPage, movementPageSize, search, refreshKey]);
+  return <>
+    <div className="inventory-summary"><div><span className="metric-label">Produits actifs</span><strong>{totalCount}</strong></div><div><span className="metric-label">Quantite totale en stock</span><strong>{formatQuantity(totalStockQuantity)}</strong></div><button className="primary-button" onClick={onCreate}><ArrowDownUp size={16} />Ajuster le stock</button></div>
+    <section className="panel"><PanelHeader title="Niveau de stock" subtitle="Entrepot unique - quantites avec trois decimales" /><div className="table-wrap"><table><thead><tr><th>Produit</th><th>Reference</th><th>Quantite disponible</th><th>Cout moyen</th></tr></thead><tbody>{rows.map((row) => <tr key={row.id}><td><b>{row.name}</b></td><td className="code-text">{row.sku}</td><td><span className={"quantity-pill " + (BigInt(row.stockQuantityMilli) <= 0n ? "danger" : "")}>{formatQuantity(row.stockQuantityMilli)} {row.unit}</span></td><td>{formatMinor(row.averageCostMinor)}</td></tr>)}</tbody></table></div></section>
+    <section className="panel"><PanelHeader title="Mouvements recents" subtitle="Achats, livraisons confirmees, contrepassations et ajustements" action={<button className="text-button" onClick={() => { setRefreshKey((value) => value + 1); onReload(); }}>Actualiser</button>} /><div className="table-wrap"><table><thead><tr><th>Produit</th><th>Mouvement</th><th>Variation</th><th>Solde apres</th><th>Date</th><th>Note</th></tr></thead><tbody>{movements.map((row) => <tr key={row.id}><td><b>{row.product.name}</b><small className="sub-cell">{row.product.sku}</small></td><td><StatusPill status={row.movementType} /></td><td className={row.quantityMilli.startsWith("-") ? "negative-value" : "positive-value"}>{formatQuantity(row.quantityMilli)} {row.product.unit}</td><td>{formatQuantity(row.balanceAfterMilli)} {row.product.unit}</td><td>{dateLabel(row.createdAt)}</td><td className="muted-cell">{row.note ?? "-"}{row.movementType === "STOCK_ADJUSTMENT" && <button className="text-button danger-text" onClick={() => { const reason = window.prompt("Motif de la contrepassation de cet ajustement :"); if (reason) onAction("/inventory/movements/" + row.id + "/reverse", "POST", { reason }, "Ajustement de stock contrepass?"); }}>Contrepasser</button>}</td></tr>)}</tbody></table>{movements.length === 0 && <div className="table-empty">Aucun mouvement de stock.</div>}</div>{movementMeta && <PaginationControls meta={movementMeta} onPage={setMovementPage} onPageSize={(size) => { setMovementPageSize(size); setMovementPage(1); }} />}</section>
+  </>;
 }
 
 function PartiesView({ kind, rows, accounts, onOpenLedger, onEdit, onDelete, onRestore }: { kind: "customer" | "supplier"; rows: Party[]; accounts?: boolean; onOpenLedger: (kind: "customer" | "supplier", party: Party) => void; onEdit?: (kind: "customer" | "supplier", party: Party) => void; onDelete: (path: string) => void; onRestore: (path: string) => void }) {
@@ -663,8 +746,8 @@ function ReviewDialog({ request, products, token, onClose, onSaved }: { request:
   return <div className="modal-backdrop"><section className="modal-card review-modal"><div className="modal-header"><div><span className="eyebrow">EXAMEN ADMINISTRATEUR - {request.reference}</span><h2>Examiner et modifier la demande</h2></div><button className="icon-button" onClick={onClose}><X size={18} /></button></div><div className="review-client"><span className="party-token">{request.customer.name.slice(0, 1)}</span><div><b>{request.customer.name}</b><small>Envoyee le {dateLabel(request.createdAt)}</small></div></div><div className="review-lines">{lines.map((line, index) => <div className="review-line" key={`${request.id}-${index}`}><label>Produit<select value={line.productId} onChange={(event) => updateLine(index, "productId", event.target.value)}>{products.filter((product) => !product.deletedAt).map((product) => <option key={product.id} value={product.id}>{product.sku}  -  {product.name}</option>)}</select></label><label>Quantite<input type="number" step="0.001" value={line.quantity} onChange={(event) => updateLine(index, "quantity", event.target.value)} /></label><label>Prix (TND)<input type="number" step="0.001" value={line.unitPrice} onChange={(event) => updateLine(index, "unitPrice", event.target.value)} /></label><button className="icon-button remove-line" title="Supprimer la ligne" onClick={() => setLines((current) => current.filter((_, i) => i !== index))}><X size={15} /></button></div>)}<button className="text-button" onClick={() => setLines((current) => [...current, { productId: products.find((product) => !product.deletedAt)?.id ?? "", quantity: "1", unitPrice: "0.000" }])}><Plus size={14} />Ajouter un produit</button></div><FormField label="Note administrateur"><textarea value={note} onChange={(event) => setNote(event.target.value)} rows={3} placeholder="Note facultative pour cette commande" /></FormField>{error && <div className="form-error">{error}</div>}<div className="inline-note">L'examen ne modifie pas le stock. Confirmez la livraison separement apres verification du stock.</div><div className="modal-footer"><button className="secondary-button" onClick={onClose}>Annuler</button><button className="primary-button" onClick={() => void save()} disabled={busy}>{busy ? "Enregistrement..." : "Enregistrer la demande"}</button></div></section></div>;
 }
 
-function LedgerDialog({ ledger, onClose, onPayment, onReverse }: { ledger: { kind: "customer" | "supplier"; party: Party; entries: LedgerEntry[]; balanceMinor: string }; onClose: () => void; onPayment: () => void; onReverse: (entry: LedgerEntry) => void }) {
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="modal-card ledger-modal"><div className="modal-header"><div><span className="eyebrow">{ledger.kind === "customer" ? "COMPTE CLIENT" : "COMPTE FOURNISSEUR"}</span><h2>{ledger.party.name}</h2></div><button className="icon-button" onClick={onClose} aria-label="Fermer"><X size={18} /></button></div><div className="ledger-balance"><span>Solde courant</span><strong>{formatMinor(ledger.balanceMinor)}</strong><small>Un solde client positif est a recevoir ; un solde fournisseur positif est a payer.</small></div><div className="ledger-table"><table><thead><tr><th>Date</th><th>Ecriture</th><th>Montant</th><th>Solde</th><th /></tr></thead><tbody>{ledger.entries.map((entry) => <tr key={entry.id}><td>{dateLabel(entry.createdAt)}</td><td><b>{entry.entryType}</b><small className="sub-cell">{entry.description}</small></td><td className={entry.amountMinor.startsWith("-") ? "negative-value" : "positive-value"}>{formatMinor(entry.amountMinor)}</td><td className="amount-cell">{formatMinor(entry.runningBalanceMinor)}</td><td>{entry.entryType === "PAYMENT" && entry.sourceId ? <button className="text-button danger-text" onClick={() => onReverse(entry)}>Contrepasser</button> : null}</td></tr>)}</tbody></table>{ledger.entries.length === 0 && <div className="table-empty">Aucune ecriture pour le moment.</div>}</div><div className="modal-footer"><button className="secondary-button" onClick={onClose}>Fermer</button><button className="primary-button" onClick={onPayment}><Wallet size={15} />Enregistrer un paiement</button></div></section></div>;
+function LedgerDialog({ ledger, onPageChange, onClose, onPayment, onReverse }: { ledger: { kind: "customer" | "supplier"; party: Party; entries: LedgerEntry[]; balanceMinor: string; meta: PageMeta }; onPageChange: (page: number, size: 20 | 50 | 100) => void; onClose: () => void; onPayment: () => void; onReverse: (entry: LedgerEntry) => void }) {
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="modal-card ledger-modal"><div className="modal-header"><div><span className="eyebrow">{ledger.kind === "customer" ? "COMPTE CLIENT" : "COMPTE FOURNISSEUR"}</span><h2>{ledger.party.name}</h2></div><button className="icon-button" onClick={onClose} aria-label="Fermer"><X size={18} /></button></div><div className="ledger-balance"><span>Solde courant</span><strong>{formatMinor(ledger.balanceMinor)}</strong><small>Un solde client positif est a recevoir ; un solde fournisseur positif est a payer.</small></div><div className="ledger-table"><table><thead><tr><th>Date</th><th>Ecriture</th><th>Montant</th><th>Solde</th><th /></tr></thead><tbody>{ledger.entries.map((entry) => <tr key={entry.id}><td>{dateLabel(entry.createdAt)}</td><td><b>{entry.entryType}</b><small className="sub-cell">{entry.description}</small></td><td className={entry.amountMinor.startsWith("-") ? "negative-value" : "positive-value"}>{formatMinor(entry.amountMinor)}</td><td className="amount-cell">{formatMinor(entry.runningBalanceMinor)}</td><td>{entry.entryType === "PAYMENT" && entry.sourceId ? <button className="text-button danger-text" onClick={() => onReverse(entry)}>Contrepasser</button> : null}</td></tr>)}</tbody></table>{ledger.entries.length === 0 && <div className="table-empty">Aucune ecriture pour le moment.</div>}</div><PaginationControls meta={ledger.meta} onPage={(page) => onPageChange(page, ledger.meta.pageSize)} onPageSize={(size) => onPageChange(1, size)} /><div className="modal-footer"><button className="secondary-button" onClick={onClose}>Fermer</button><button className="primary-button" onClick={onPayment}><Wallet size={15} />Enregistrer un paiement</button></div></section></div>;
 }
 
 function PanelHeader({ title, subtitle, action }: { title: string; subtitle?: string; action?: React.ReactNode }) { return <div className="panel-header"><div><h2>{title}</h2>{subtitle && <p>{subtitle}</p>}</div>{action}</div>; }
@@ -673,7 +756,18 @@ function StatusPill({ status }: { status: string }) { const kind = status.toLowe
 function RowAction({ label, icon: Icon, onClick }: { label: string; icon: typeof Archive; onClick: () => void }) { return <button className="icon-button row-action" title={label} aria-label={label} onClick={onClick}><Icon size={15} /></button>; }
 function EmptyState({ title, message }: { title: string; message: string }) { return <div className="empty-state"><div className="empty-icon"><Package size={20} /></div><b>{title}</b><span>{message}</span></div>; }
 
-function filterRows<T>(rows: T[], search: string, getText: (row: T) => string): T[] { const value = search.trim().toLowerCase(); return value ? rows.filter((row) => getText(row).toLowerCase().includes(value)) : rows; }
+function isPaginatedView(view: NavKey) { return ["requests", "deliveries", "products", "inventory", "customers", "suppliers", "client-accounts", "supplier-accounts", "bills", "expenses", "team", "audit"].includes(view); }
+function PaginationControls({ meta, onPage, onPageSize }: { meta: PageMeta; onPage: (page: number) => void; onPageSize: (size: 20 | 50 | 100) => void }) {
+  const start = meta.total === 0 ? 0 : (meta.page - 1) * meta.pageSize + 1;
+  const end = Math.min(meta.page * meta.pageSize, meta.total);
+  return <nav className="pagination-controls" aria-label="Pagination">
+    <span>{start}–{end} sur {meta.total}</span>
+    <label>Par page <select value={meta.pageSize} onChange={(event) => onPageSize(Number(event.target.value) as 20 | 50 | 100)}><option value={20}>20</option><option value={50}>50</option><option value={100}>100</option></select></label>
+    <button type="button" className="secondary-button" disabled={meta.page <= 1} onClick={() => onPage(meta.page - 1)}>Précédent</button>
+    <span>Page {meta.page} sur {Math.max(1, meta.totalPages)}</span>
+    <button type="button" className="secondary-button" disabled={meta.page >= meta.totalPages} onClick={() => onPage(meta.page + 1)}>Suivant</button>
+  </nav>;
+}
 function createTitle(mode: FormMode) { return ({ product: "Ajouter un produit", customer: "Ajouter un client", supplier: "Ajouter un fournisseur", request: "Nouvelle demande", bill: "Nouvelle facture d'achat", "client-payment": "Paiement client", "supplier-payment": "Paiement fournisseur", expense: "Ajouter une charge", category: "Ajouter une categorie", adjustment: "Ajuster le stock", user: "Creer un acces client" })[mode]; }
 function createButton(active: NavKey) { return ({ products: "Ajouter un produit", customers: "Ajouter un client", suppliers: "Ajouter un fournisseur", requests: "Nouvelle demande", bills: "Nouvelle facture", expenses: "Ajouter une charge", inventory: "Ajuster le stock", team: "Ajouter un acces" } as Partial<Record<NavKey, string>>)[active] ?? "Ajouter"; }
 function canCreate(active: NavKey, admin: boolean) { if (active === "products" || active === "requests") return true; return admin && ["customers", "suppliers", "bills", "expenses", "inventory", "team"].includes(active); }

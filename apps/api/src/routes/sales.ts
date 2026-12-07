@@ -5,15 +5,22 @@ import { getAuthUser, requireAdmin } from "../middleware/auth.js";
 import { writeAudit } from "../lib/audit.js";
 import { moneyToMinor, multiplyQuantityByUnitPrice, newReference, quantityToMilli, toJsonSafe } from "../lib/values.js";
 import { routeParam } from "../lib/route-param.js";
+import { invalidPage, parsePageParams, sendPaginated } from "../lib/pagination.js";
 
 const router = Router();
 
 router.get("/requests", async (request, response) => {
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
   const user = getAuthUser(request);
   const includeDeleted = user.roles.includes("ADMIN") && request.query.includeDeleted === "true";
-  const where = user.roles.includes("ADMIN") ? (includeDeleted ? {} : { deletedAt: null }) : { customerId: user.customerId ?? "", deletedAt: null };
-  const data = await prisma.salesRequest.findMany({ where, include: { customer: true, lines: { include: { product: true } }, delivery: true }, orderBy: { createdAt: "desc" }, take: 500 });
-  response.json({ data: toJsonSafe(data) });
+  const baseWhere = user.roles.includes("ADMIN") ? (includeDeleted ? {} : { deletedAt: null }) : { customerId: user.customerId ?? "", deletedAt: null };
+  const where = { ...baseWhere, ...(page.q ? { OR: [{ reference: { contains: page.q } }, { status: { contains: page.q } }, { customer: { name: { contains: page.q } } }] } : {}) };
+  const [data, total] = await Promise.all([
+    prisma.salesRequest.findMany({ where, include: { customer: true, lines: { include: { product: true } }, delivery: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: page.skip, take: page.pageSize }),
+    prisma.salesRequest.count({ where }),
+  ]);
+  sendPaginated(response, toJsonSafe(data), total, page);
 });
 
 router.post("/requests", async (request, response) => {
@@ -206,9 +213,15 @@ router.post("/deliveries/:id/reverse", requireAdmin, async (request, response) =
   }
 });
 
-router.get("/deliveries", requireAdmin, async (_request, response) => {
-  const data = await prisma.salesDelivery.findMany({ include: { customer: true, lines: true, request: true }, orderBy: { createdAt: "desc" }, take: 500 });
-  response.json({ data: toJsonSafe(data) });
+router.get("/deliveries", requireAdmin, async (request, response) => {
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
+  const where = page.q ? { OR: [{ reference: { contains: page.q } }, { status: { contains: page.q } }, { customer: { name: { contains: page.q } } }] } : {};
+  const [data, total] = await Promise.all([
+    prisma.salesDelivery.findMany({ where, include: { customer: true, lines: true, request: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: page.skip, take: page.pageSize }),
+    prisma.salesDelivery.count({ where }),
+  ]);
+  sendPaginated(response, toJsonSafe(data), total, page);
 });
 
 router.delete("/requests/:id", async (request, response) => {

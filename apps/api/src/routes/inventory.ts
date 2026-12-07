@@ -5,19 +5,33 @@ import { getAuthUser, requireAdmin } from "../middleware/auth.js";
 import { writeAudit } from "../lib/audit.js";
 import { newReference, quantityToMilli, toJsonSafe } from "../lib/values.js";
 import { routeParam } from "../lib/route-param.js";
+import { invalidPage, parsePageParams, sendPaginated } from "../lib/pagination.js";
 
 const router = Router();
 router.use(requireAdmin);
 
-router.get("/balance", async (_request, response) => {
-  const products = await prisma.product.findMany({ where: { deletedAt: null }, orderBy: { name: "asc" } });
-  response.json({ data: toJsonSafe(products.map((product) => ({ id: product.id, sku: product.sku, name: product.name, unit: product.unit, stockQuantityMilli: product.stockQuantityMilli, purchasePriceMinor: product.purchasePriceMinor, averageCostMinor: product.averageCostMinor }))) });
+router.get("/balance", async (request, response) => {
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
+  const where = { deletedAt: null, ...(page.q ? { OR: [{ name: { contains: page.q } }, { sku: { contains: page.q } }] } : {}) };
+  const [products, total, stockSummary] = await Promise.all([
+    prisma.product.findMany({ where, orderBy: [{ name: "asc" }, { id: "asc" }], skip: page.skip, take: page.pageSize }),
+    prisma.product.count({ where }),
+    prisma.product.aggregate({ where: { deletedAt: null }, _sum: { stockQuantityMilli: true } }),
+  ]);
+  sendPaginated(response, toJsonSafe(products.map((product) => ({ id: product.id, sku: product.sku, name: product.name, unit: product.unit, stockQuantityMilli: product.stockQuantityMilli, purchasePriceMinor: product.purchasePriceMinor, averageCostMinor: product.averageCostMinor }))), total, page, { summary: { stockQuantityMilli: (stockSummary._sum.stockQuantityMilli ?? 0n).toString() } });
 });
 
 router.get("/movements", async (request, response) => {
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
   const productId = typeof request.query.productId === "string" ? request.query.productId : undefined;
-  const data = await prisma.inventoryMovement.findMany({ where: productId ? { productId } : {}, include: { product: { select: { sku: true, name: true, unit: true } } }, orderBy: { createdAt: "desc" }, take: 500 });
-  response.json({ data: toJsonSafe(data) });
+  const where = { ...(productId ? { productId } : {}), ...(page.q ? { OR: [{ movementType: { contains: page.q } }, { note: { contains: page.q } }, { product: { name: { contains: page.q } } }, { product: { sku: { contains: page.q } } }] } : {}) };
+  const [data, total] = await Promise.all([
+    prisma.inventoryMovement.findMany({ where, include: { product: { select: { sku: true, name: true, unit: true } } }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: page.skip, take: page.pageSize }),
+    prisma.inventoryMovement.count({ where }),
+  ]);
+  sendPaginated(response, toJsonSafe(data), total, page);
 });
 
 router.post("/adjustments", async (request, response) => {

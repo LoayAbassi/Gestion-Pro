@@ -6,6 +6,7 @@ import { getAuthUser, requireAdmin } from "../middleware/auth.js";
 import { writeAudit } from "../lib/audit.js";
 import { multiplyQuantityByUnitPrice, toJsonSafe } from "../lib/values.js";
 import { routeParam } from "../lib/route-param.js";
+import { invalidPage, parsePageParams, sendPaginated } from "../lib/pagination.js";
 
 const router = Router();
 
@@ -75,20 +76,25 @@ router.get("/reports/profit", requireAdmin, async (request, response) => {
 });
 
 router.get("/audit-events", requireAdmin, async (request, response) => {
-  const requestedPage = Number(request.query.page ?? 1);
-  const pageSize = 50;
-  const page = Number.isInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
+  const where = page.q ? { OR: [{ action: { contains: page.q } }, { entityType: { contains: page.q } }, { entityId: { contains: page.q } }, { actor: { name: { contains: page.q } } }, { actor: { email: { contains: page.q } } }] } : {};
   const [items, total] = await Promise.all([
-    prisma.auditEvent.findMany({ include: { actor: { select: { name: true, email: true } } }, orderBy: { createdAt: "desc" }, skip: (page - 1) * pageSize, take: pageSize }),
-    prisma.auditEvent.count(),
+    prisma.auditEvent.findMany({ where, include: { actor: { select: { name: true, email: true } } }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: page.skip, take: page.pageSize }),
+    prisma.auditEvent.count({ where }),
   ]);
-  response.json({ data: toJsonSafe(items), page, pageSize, total });
+  sendPaginated(response, toJsonSafe(items), total, page);
 });
 
 router.get("/users", requireAdmin, async (request, response) => {
-  const where = { roles: { some: { role: { name: "CLIENT" } } }, ...(request.query.includeDeleted === "true" ? {} : { deletedAt: null }) };
-  const data = await prisma.user.findMany({ where, include: { customer: true, roles: { include: { role: true } } }, orderBy: { name: "asc" } });
-  response.json({ data: toJsonSafe(data.map(({ passwordHash: _passwordHash, ...user }) => user)) });
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
+  const where = { roles: { some: { role: { name: "CLIENT" } } }, ...(request.query.includeDeleted === "true" ? {} : { deletedAt: null }), ...(page.q ? { OR: [{ name: { contains: page.q } }, { email: { contains: page.q } }, { customer: { name: { contains: page.q } } }] } : {}) };
+  const [data, total] = await Promise.all([
+    prisma.user.findMany({ where, include: { customer: true, roles: { include: { role: true } } }, orderBy: [{ name: "asc" }, { id: "asc" }], skip: page.skip, take: page.pageSize }),
+    prisma.user.count({ where }),
+  ]);
+  sendPaginated(response, toJsonSafe(data.map(({ passwordHash: _passwordHash, ...user }) => user)), total, page);
 });
 
 router.post("/users", requireAdmin, async (request, response) => {

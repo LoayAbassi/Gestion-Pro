@@ -5,13 +5,20 @@ import { getAuthUser, requireAdmin } from "../middleware/auth.js";
 import { writeAudit } from "../lib/audit.js";
 import { moneyToMinor, toJsonSafe } from "../lib/values.js";
 import { routeParam } from "../lib/route-param.js";
+import { invalidPage, parsePageParams, sendPaginated } from "../lib/pagination.js";
 
 const router = Router();
 
 router.get("/products", async (request, response) => {
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
   const includeDeleted = request.query.includeDeleted === "true" && request.authUser?.roles.includes("ADMIN");
-  const products = await prisma.product.findMany({ where: includeDeleted ? {} : { deletedAt: null }, orderBy: { name: "asc" } });
-  response.json({ data: toJsonSafe(products) });
+  const where = { ...(includeDeleted ? {} : { deletedAt: null }), ...(page.q ? { OR: [{ name: { contains: page.q } }, { sku: { contains: page.q } }, { description: { contains: page.q } }] } : {}) };
+  const [products, total] = await Promise.all([
+    prisma.product.findMany({ where, orderBy: [{ name: "asc" }, { id: "asc" }], skip: page.skip, take: page.pageSize }),
+    prisma.product.count({ where }),
+  ]);
+  sendPaginated(response, toJsonSafe(products), total, page);
 });
 
 router.post("/products", requireAdmin, async (request, response) => {

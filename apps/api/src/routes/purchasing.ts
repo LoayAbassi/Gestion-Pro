@@ -5,14 +5,21 @@ import { getAuthUser, requireAdmin } from "../middleware/auth.js";
 import { writeAudit } from "../lib/audit.js";
 import { moneyToMinor, multiplyQuantityByUnitPrice, newReference, quantityToMilli, toJsonSafe } from "../lib/values.js";
 import { routeParam } from "../lib/route-param.js";
+import { invalidPage, parsePageParams, sendPaginated } from "../lib/pagination.js";
 
 const router = Router();
 router.use(requireAdmin);
 
 router.get("/supplier-bills", async (request, response) => {
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
   const includeDeleted = request.query.includeDeleted === "true";
-  const data = await prisma.supplierBill.findMany({ where: includeDeleted ? {} : { deletedAt: null }, include: { supplier: true, lines: { include: { product: true } } }, orderBy: { createdAt: "desc" }, take: 500 });
-  response.json({ data: toJsonSafe(data) });
+  const where = { ...(includeDeleted ? {} : { deletedAt: null }), ...(page.q ? { OR: [{ reference: { contains: page.q } }, { supplierReference: { contains: page.q } }, { status: { contains: page.q } }, { supplier: { name: { contains: page.q } } }] } : {}) };
+  const [data, total] = await Promise.all([
+    prisma.supplierBill.findMany({ where, include: { supplier: true, lines: { include: { product: true } } }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: page.skip, take: page.pageSize }),
+    prisma.supplierBill.count({ where }),
+  ]);
+  sendPaginated(response, toJsonSafe(data), total, page);
 });
 
 router.post("/supplier-bills", async (request, response) => {
@@ -309,8 +316,14 @@ router.post("/supplier-bills/:id/update-average-cost", async (request, response)
 });
 
 router.get("/products/:id/average-cost/history", async (request, response) => {
-  const data = await prisma.averageCostEvent.findMany({ where: { productId: routeParam(request) }, include: { createdBy: { select: { name: true } } }, orderBy: { createdAt: "desc" } });
-  response.json({ data: toJsonSafe(data) });
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
+  const where = { productId: routeParam(request) };
+  const [data, total] = await Promise.all([
+    prisma.averageCostEvent.findMany({ where, include: { createdBy: { select: { name: true } } }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: page.skip, take: page.pageSize }),
+    prisma.averageCostEvent.count({ where }),
+  ]);
+  sendPaginated(response, toJsonSafe(data), total, page);
 });
 
 class DomainError extends Error {

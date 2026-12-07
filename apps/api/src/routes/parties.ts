@@ -5,12 +5,17 @@ import { getAuthUser, requireAdmin } from "../middleware/auth.js";
 import { writeAudit } from "../lib/audit.js";
 import { toJsonSafe } from "../lib/values.js";
 import { routeParam } from "../lib/route-param.js";
+import { invalidPage, parsePageParams, sendPaginated } from "../lib/pagination.js";
 
 const router = Router();
 
 router.get("/customers", requireAdmin, async (request, response) => {
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
   const includeDeleted = request.query.includeDeleted === "true";
-  response.json({ data: toJsonSafe(await prisma.customer.findMany({ where: includeDeleted ? {} : { deletedAt: null }, orderBy: { name: "asc" } })) });
+  const where = { ...(includeDeleted ? {} : { deletedAt: null }), ...(page.q ? { OR: [{ name: { contains: page.q } }, { email: { contains: page.q } }, { phone: { contains: page.q } }] } : {}) };
+  const [items, total] = await Promise.all([prisma.customer.findMany({ where, orderBy: [{ name: "asc" }, { id: "asc" }], skip: page.skip, take: page.pageSize }), prisma.customer.count({ where })]);
+  sendPaginated(response, toJsonSafe(items), total, page);
 });
 router.post("/customers", requireAdmin, async (request, response) => createParty(request, response, "customer"));
 router.patch("/customers/:id", requireAdmin, async (request, response) => updateParty(request, response, "customer"));
@@ -18,8 +23,12 @@ router.delete("/customers/:id", requireAdmin, async (request, response) => softD
 router.post("/customers/:id/restore", requireAdmin, async (request, response) => restoreParty(request, response, "customer"));
 
 router.get("/suppliers", requireAdmin, async (request, response) => {
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
   const includeDeleted = request.query.includeDeleted === "true";
-  response.json({ data: toJsonSafe(await prisma.supplier.findMany({ where: includeDeleted ? {} : { deletedAt: null }, orderBy: { name: "asc" } })) });
+  const where = { ...(includeDeleted ? {} : { deletedAt: null }), ...(page.q ? { OR: [{ name: { contains: page.q } }, { email: { contains: page.q } }, { phone: { contains: page.q } }] } : {}) };
+  const [items, total] = await Promise.all([prisma.supplier.findMany({ where, orderBy: [{ name: "asc" }, { id: "asc" }], skip: page.skip, take: page.pageSize }), prisma.supplier.count({ where })]);
+  sendPaginated(response, toJsonSafe(items), total, page);
 });
 router.post("/suppliers", requireAdmin, async (request, response) => createParty(request, response, "supplier"));
 router.patch("/suppliers/:id", requireAdmin, async (request, response) => updateParty(request, response, "supplier"));
@@ -37,8 +46,11 @@ router.get("/customers/:id/ledger", async (request, response) => {
     response.status(404).json({ error: { code: "NOT_FOUND", message: "Customer not found" } });
     return;
   }
-  const entries = await prisma.clientLedgerEntry.findMany({ where: { customerId: customer.id }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
-  response.json({ data: toJsonSafe(entries), balanceMinor: customer.ledgerBalanceMinor.toString() });
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
+  const where = { customerId: customer.id, ...(page.q ? { OR: [{ description: { contains: page.q } }, { entryType: { contains: page.q } }] } : {}) };
+  const [entries, total] = await Promise.all([prisma.clientLedgerEntry.findMany({ where, orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: page.skip, take: page.pageSize }), prisma.clientLedgerEntry.count({ where })]);
+  response.json({ data: toJsonSafe(entries), balanceMinor: customer.ledgerBalanceMinor.toString(), meta: { page: page.page, pageSize: page.pageSize, total, totalPages: Math.ceil(total / page.pageSize) } });
 });
 
 router.get("/suppliers/:id/ledger", requireAdmin, async (request, response) => {
@@ -47,8 +59,11 @@ router.get("/suppliers/:id/ledger", requireAdmin, async (request, response) => {
     response.status(404).json({ error: { code: "NOT_FOUND", message: "Supplier not found" } });
     return;
   }
-  const entries = await prisma.supplierLedgerEntry.findMany({ where: { supplierId: supplier.id }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
-  response.json({ data: toJsonSafe(entries), balanceMinor: supplier.ledgerBalanceMinor.toString() });
+  const page = parsePageParams(request);
+  if (!page) { invalidPage(response); return; }
+  const where = { supplierId: supplier.id, ...(page.q ? { OR: [{ description: { contains: page.q } }, { entryType: { contains: page.q } }] } : {}) };
+  const [entries, total] = await Promise.all([prisma.supplierLedgerEntry.findMany({ where, orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: page.skip, take: page.pageSize }), prisma.supplierLedgerEntry.count({ where })]);
+  response.json({ data: toJsonSafe(entries), balanceMinor: supplier.ledgerBalanceMinor.toString(), meta: { page: page.page, pageSize: page.pageSize, total, totalPages: Math.ceil(total / page.pageSize) } });
 });
 
 async function createParty(request: import("express").Request, response: import("express").Response, kind: "customer" | "supplier") {

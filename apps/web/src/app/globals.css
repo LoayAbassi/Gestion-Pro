@@ -38,6 +38,12 @@ button:disabled { opacity: .65; cursor: wait; }
 .nav-item:hover { color: #fff; background: #ffffff0c; }
 .nav-item.selected { background: #2d5681; color: #fff; box-shadow: inset 2px 0 #77a9f2; }
 .nav-item.selected svg { color: #a9ccff; }
+.pagination-controls { display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding: 14px 4px 4px; color: #64748b; font-size: 13px; }
+.pagination-controls label { display: flex; align-items: center; gap: 6px; }
+.pagination-controls select { min-height: 34px; border: 1px solid #dbe2ea; border-radius: 8px; padding: 0 8px; background: #fff; color: #243449; }
+.pagination-controls .secondary-button { min-height: 34px; padding: 0 10px; }
+.pagination-controls .secondary-button:disabled { opacity: .45; cursor: not-allowed; }
+@media (max-width: 640px) { .pagination-controls { justify-content: center; flex-wrap: wrap; gap: 8px; } }
 .sidebar-bottom { padding: 12px; border-top: 1px solid #ffffff12; }
 .help-card { padding: 10px; display: flex; align-items: center; gap: 9px; border-radius: 8px; background: #ffffff0a; }
 .help-icon { width: 28px; height: 28px; display: grid; place-items: center; color: #8eb3e7; border-radius: 7px; background: #4e75a533; }

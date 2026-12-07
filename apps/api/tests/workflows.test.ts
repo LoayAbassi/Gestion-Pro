@@ -99,6 +99,30 @@ test("bill, cost update, sales confirmation, ledger payment, and reversal preser
   assert.equal(product.status, 201);
   assert.equal(productTwo.status, 201);
   assert.equal(product.body.data.purchasePriceMinor, "4250");
+  for (let index = 0; index < 19; index += 1) {
+    await prisma.product.create({ data: {
+      sku: `PAGE-${process.pid}-${index}`, name: `Zulu Pagination Product ${String(index).padStart(2, "0")}`,
+      unit: "unit", salePriceMinor: 1000n, purchasePriceMinor: 500n,
+    } });
+  }
+  const productPageOne = await call("/products?page=1&pageSize=20", undefined, token);
+  const productPageTwo = await call("/products?page=2&pageSize=20", undefined, token);
+  assert.equal(productPageOne.body.meta.total, 21);
+  assert.equal(productPageOne.body.meta.totalPages, 2);
+  assert.equal(productPageOne.body.data.length, 20);
+  assert.equal(productPageTwo.body.data.length, 1);
+  assert.equal(new Set([...productPageOne.body.data, ...productPageTwo.body.data].map((row: { id: string }) => row.id)).size, 21, "stable page ordering must not duplicate records across pages");
+  const archivedPageFixture = productPageTwo.body.data[0] as { id: string; name: string };
+  assert.equal((await call(`/products/${archivedPageFixture.id}`, undefined, token, "DELETE")).status, 200);
+  const activeSearch = await call(`/products?page=1&pageSize=20&q=${encodeURIComponent(archivedPageFixture.name)}`, undefined, token);
+  const archivedSearch = await call(`/products?page=1&pageSize=20&includeDeleted=true&q=${encodeURIComponent(archivedPageFixture.name)}`, undefined, token);
+  assert.equal(activeSearch.body.meta.total, 0);
+  assert.equal(archivedSearch.body.meta.total, 1, "search filters must continue to include archived records when requested");
+  assert.equal((await call(`/products/${archivedPageFixture.id}/restore`, {}, token)).status, 200);
+  const searchedProducts = await call("/products?page=1&pageSize=20&q=est%20Pro", undefined, token);
+  assert.equal(searchedProducts.body.meta.total, 2, "partial server-side search returns only matching rows");
+  assert.ok(searchedProducts.body.data.some((row: { name: string }) => row.name === "Second Test Product"));
+  assert.equal((await call("/products?page=1&pageSize=10", undefined, token)).status, 400, "unsupported page sizes are rejected");
   const purchasePriceEdit = await call(`/products/${product.body.data.id}`, { sku: product.body.data.sku, name: product.body.data.name, unit: product.body.data.unit, salePrice: "10.000", purchasePrice: "4.251" }, token, "PATCH");
   assert.equal(purchasePriceEdit.status, 200);
   assert.equal(purchasePriceEdit.body.data.purchasePriceMinor, "4251");
