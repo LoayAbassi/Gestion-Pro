@@ -2,11 +2,13 @@ import "dotenv/config";
 import type { NextFunction, Request, Response } from "express";
 import { jwtVerify } from "jose";
 import { prisma } from "../db.js";
+import { getJwtSecret } from "../lib/jwt-secret.js";
 
 export type AuthenticatedUser = {
   id: string;
   email: string;
   name: string;
+  address: string | null;
   customerId: string | null;
   roles: string[];
   permissions: string[];
@@ -20,7 +22,7 @@ declare global {
   }
 }
 
-const secret = new TextEncoder().encode(process.env.JWT_SECRET ?? "local-only-change-this-jwt-secret-before-deploying");
+const secret = getJwtSecret();
 
 export async function authenticate(request: Request, response: Response, next: NextFunction) {
   const header = request.header("authorization");
@@ -45,6 +47,7 @@ export async function authenticate(request: Request, response: Response, next: N
       id: user.id,
       email: user.email,
       name: user.name,
+      address: user.address,
       customerId: user.customerId,
       roles: user.roles.map(({ role }) => role.name),
       permissions: [...new Set(user.roles.flatMap(({ role }) => role.permissions.map(({ permission }) => permission.key)))],

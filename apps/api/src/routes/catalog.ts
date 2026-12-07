@@ -23,7 +23,7 @@ router.post("/products", requireAdmin, async (request, response) => {
   const product = await prisma.product.create({
     data: {
       sku: parsed.data.sku, name: parsed.data.name, description: parsed.data.description || null,
-      unit: parsed.data.unit, salePriceMinor: moneyToMinor(parsed.data.salePrice),
+      unit: parsed.data.unit, salePriceMinor: moneyToMinor(parsed.data.salePrice), purchasePriceMinor: moneyToMinor(parsed.data.purchasePrice),
     },
   });
   await writeAudit(prisma.auditEvent, getAuthUser(request).id, "CREATE", "Product", product.id, undefined, product);
@@ -43,7 +43,7 @@ router.patch("/products/:id", requireAdmin, async (request, response) => {
   }
   const after = await prisma.product.update({
     where: { id: before.id },
-    data: { sku: parsed.data.sku, name: parsed.data.name, description: parsed.data.description || null, unit: parsed.data.unit, salePriceMinor: moneyToMinor(parsed.data.salePrice) },
+    data: { sku: parsed.data.sku, name: parsed.data.name, description: parsed.data.description || null, unit: parsed.data.unit, salePriceMinor: moneyToMinor(parsed.data.salePrice), purchasePriceMinor: moneyToMinor(parsed.data.purchasePrice) },
   });
   await writeAudit(prisma.auditEvent, getAuthUser(request).id, "UPDATE", "Product", after.id, before, after);
   response.json({ data: toJsonSafe(after) });

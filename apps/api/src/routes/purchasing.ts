@@ -84,6 +84,92 @@ router.post("/supplier-bills/:id/validate", async (request, response) => {
   }
 });
 
+router.patch("/supplier-bills/:id", async (request, response) => {
+  const parsed = supplierBillSchema.safeParse(request.body);
+  if (!parsed.success) {
+    response.status(400).json({ error: { code: "VALIDATION_ERROR", message: "Vérifiez les champs de la facture", details: parsed.error.flatten() } });
+    return;
+  }
+  if (new Set(parsed.data.lines.map((line) => line.productId)).size !== parsed.data.lines.length) {
+    response.status(400).json({ error: { code: "DUPLICATE_PRODUCT", message: "Un produit ne peut apparaître qu'une fois" } });
+    return;
+  }
+  const actor = getAuthUser(request);
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      const before = await tx.supplierBill.findUnique({ where: { id: routeParam(request) }, include: { supplier: true, lines: true } });
+      if (!before || before.deletedAt) throw new DomainError(404, "NOT_FOUND", "Facture fournisseur introuvable");
+      if (before.status !== "DRAFT" && before.status !== "VALIDATED") throw new DomainError(409, "POSTED_RECORD", "Une facture contrepassée ne peut plus être modifiée");
+      const supplier = await tx.supplier.findFirst({ where: { id: parsed.data.supplierId, deletedAt: null } });
+      const products = await tx.product.findMany({ where: { id: { in: parsed.data.lines.map((line) => line.productId) }, deletedAt: null } });
+      if (!supplier || products.length !== parsed.data.lines.length) throw new DomainError(400, "INVALID_PARTY_OR_PRODUCT", "Choisissez un fournisseur et des produits actifs");
+      const lines = parsed.data.lines.map((line) => {
+        const quantityMilli = quantityToMilli(line.quantity);
+        if (quantityMilli <= 0n) throw new DomainError(400, "INVALID_QUANTITY", "La quantité doit être supérieure à zéro");
+        const unitCostMinor = moneyToMinor(line.unitCost);
+        return { productId: line.productId, quantityMilli, unitCostMinor, lineTotalMinor: multiplyQuantityByUnitPrice(quantityMilli, unitCostMinor) };
+      });
+      const totalMinor = lines.reduce((sum, line) => sum + line.lineTotalMinor, 0n);
+      if (before.status === "VALIDATED") {
+        const quantityDeltas = new Map<string, bigint>();
+        for (const line of before.lines) quantityDeltas.set(line.productId, (quantityDeltas.get(line.productId) ?? 0n) - line.quantityMilli);
+        for (const line of lines) quantityDeltas.set(line.productId, (quantityDeltas.get(line.productId) ?? 0n) + line.quantityMilli);
+        for (const [productId, delta] of quantityDeltas) {
+          if (delta === 0n) continue;
+          const changed = delta < 0n
+            ? await tx.product.updateMany({ where: { id: productId, stockQuantityMilli: { gte: -delta } }, data: { stockQuantityMilli: { decrement: -delta } } })
+            : await tx.product.updateMany({ where: { id: productId }, data: { stockQuantityMilli: { increment: delta } } });
+          if (changed.count !== 1) throw new DomainError(409, "STOCK_ALREADY_USED", "Le stock consomme ne permet pas de reduire cette facture");
+          const product = await tx.product.findUniqueOrThrow({ where: { id: productId } });
+          await tx.inventoryMovement.create({ data: {
+            productId, movementType: "SUPPLIER_BILL_AMENDMENT", quantityMilli: delta,
+            balanceAfterMilli: product.stockQuantityMilli, sourceType: "SupplierBillAmendment", sourceId: before.id,
+            note: `Modification facture ${before.reference}`, createdById: actor.id,
+          } });
+        }
+
+        if (before.supplierId === supplier.id) {
+          const balanceDelta = totalMinor - before.totalMinor;
+          if (balanceDelta !== 0n) {
+            const nextBalance = before.supplier.ledgerBalanceMinor + balanceDelta;
+            await tx.supplier.update({ where: { id: supplier.id }, data: { ledgerBalanceMinor: nextBalance } });
+            await tx.supplierLedgerEntry.create({ data: {
+              supplierId: supplier.id, entryType: "BILL_AMENDMENT", description: `Modification facture ${before.reference}`,
+              amountMinor: balanceDelta, runningBalanceMinor: nextBalance, sourceType: "SupplierBillAmendment", sourceId: before.id,
+            } });
+          }
+        } else {
+          const oldBalance = before.supplier.ledgerBalanceMinor - before.totalMinor;
+          await tx.supplier.update({ where: { id: before.supplierId }, data: { ledgerBalanceMinor: oldBalance } });
+          await tx.supplierLedgerEntry.create({ data: {
+            supplierId: before.supplierId, entryType: "BILL_AMENDMENT", description: `Retrait facture ${before.reference}`,
+            amountMinor: -before.totalMinor, runningBalanceMinor: oldBalance, sourceType: "SupplierBillAmendment", sourceId: before.id,
+          } });
+          const newBalance = supplier.ledgerBalanceMinor + totalMinor;
+          await tx.supplier.update({ where: { id: supplier.id }, data: { ledgerBalanceMinor: newBalance } });
+          await tx.supplierLedgerEntry.create({ data: {
+            supplierId: supplier.id, entryType: "BILL_AMENDMENT", description: `Affectation facture ${before.reference}`,
+            amountMinor: totalMinor, runningBalanceMinor: newBalance, sourceType: "SupplierBillAmendment", sourceId: before.id,
+          } });
+        }
+      }
+      const updated = await tx.supplierBill.update({ where: { id: before.id }, data: {
+        supplierId: supplier.id, supplierReference: parsed.data.supplierReference || null, totalMinor,
+        lines: { deleteMany: {}, create: lines },
+      }, include: { supplier: true, lines: { include: { product: true } } } });
+      await writeAudit(tx.auditEvent, actor.id, "UPDATE", "SupplierBill", before.id, before, updated, request.ip);
+      return updated;
+    });
+    response.json({ data: toJsonSafe(result) });
+  } catch (error) {
+    if (error instanceof DomainError) {
+      response.status(error.status).json({ error: { code: error.code, message: error.message } });
+      return;
+    }
+    throw error;
+  }
+});
+
 router.post("/supplier-bills/:id/reverse", async (request, response) => {
   const reason = typeof request.body?.reason === "string" ? request.body.reason.trim() : "";
   if (reason.length < 3 || reason.length > 500) {
@@ -185,6 +271,41 @@ router.post("/products/:id/average-cost/update", async (request, response) => {
     return updated;
   });
   response.json({ data: toJsonSafe(after), basis: { quantityMilli: totalQuantityMilli.toString(), costMinor: totalCostMinor.toString() } });
+});
+
+router.post("/supplier-bills/:id/update-average-cost", async (request, response) => {
+  const actor = getAuthUser(request);
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      const bill = await tx.supplierBill.findUnique({ where: { id: routeParam(request) }, include: { lines: true } });
+      if (!bill || bill.deletedAt) throw new DomainError(404, "NOT_FOUND", "Facture fournisseur introuvable");
+      if (bill.status !== "VALIDATED") throw new DomainError(409, "INVALID_STATE", "Validez la facture avant de mettre à jour les coûts moyens");
+      const updatedProducts: { id: string; name: string; oldCostMinor: string; newCostMinor: string }[] = [];
+      for (const productId of [...new Set(bill.lines.map((line) => line.productId))]) {
+        const product = await tx.product.findUnique({ where: { id: productId } });
+        if (!product) continue;
+        const aggregate = await tx.supplierBillLine.aggregate({ where: { productId, bill: { status: "VALIDATED", deletedAt: null } }, _sum: { quantityMilli: true, lineTotalMinor: true } });
+        const totalQuantityMilli = aggregate._sum.quantityMilli ?? 0n;
+        const totalCostMinor = aggregate._sum.lineTotalMinor ?? 0n;
+        if (totalQuantityMilli <= 0n) continue;
+        const newCostMinor = (totalCostMinor * 1000n + totalQuantityMilli / 2n) / totalQuantityMilli;
+        if (newCostMinor === product.averageCostMinor) continue;
+        await tx.product.update({ where: { id: productId }, data: { averageCostMinor: newCostMinor, averageCostUpdatedAt: new Date() } });
+        await tx.averageCostEvent.create({ data: { productId, oldCostMinor: product.averageCostMinor, newCostMinor, totalQuantityMilli, totalCostMinor, createdById: actor.id } });
+        await writeAudit(tx.auditEvent, actor.id, "UPDATE_AVERAGE_COST", "Product", productId, { averageCostMinor: product.averageCostMinor }, { averageCostMinor: newCostMinor, totalQuantityMilli, totalCostMinor, sourceBillId: bill.id }, request.ip);
+        updatedProducts.push({ id: product.id, name: product.name, oldCostMinor: product.averageCostMinor.toString(), newCostMinor: newCostMinor.toString() });
+      }
+      await writeAudit(tx.auditEvent, actor.id, "UPDATE_AVERAGE_COSTS_FROM_BILL", "SupplierBill", bill.id, undefined, { updatedProducts }, request.ip);
+      return updatedProducts;
+    });
+    response.json({ data: { updatedProducts: result, updatedCount: result.length } });
+  } catch (error) {
+    if (error instanceof DomainError) {
+      response.status(error.status).json({ error: { code: error.code, message: error.message } });
+      return;
+    }
+    throw error;
+  }
 });
 
 router.get("/products/:id/average-cost/history", async (request, response) => {

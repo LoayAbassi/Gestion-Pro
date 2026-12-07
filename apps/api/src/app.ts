@@ -13,9 +13,16 @@ import { authenticate } from "./middleware/auth.js";
 
 export const app = express();
 const webOrigin = process.env.WEB_ORIGIN ?? "http://localhost:3000";
+const allowedOrigins = process.env.NODE_ENV === "production"
+  ? [webOrigin]
+  : [...new Set([webOrigin, "http://localhost:3000", "http://127.0.0.1:3000"])];
+
+if (process.env.NODE_ENV === "production" && (!process.env.WEB_ORIGIN || /localhost|127\.0\.0\.1/.test(webOrigin))) {
+  throw new Error("Set WEB_ORIGIN to the deployed web app origin before starting the API in production.");
+}
 
 app.disable("x-powered-by");
-app.use(cors({ origin: [webOrigin, "http://127.0.0.1:3000"], methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"], allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key"] }));
+app.use(cors({ origin: allowedOrigins, methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"], allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key"] }));
 app.use(express.json({ limit: "1mb" }));
 app.get("/api/v1/health", (_request, response) => response.json({ status: "ok" }));
 app.use("/api/v1/auth", authRoutes);

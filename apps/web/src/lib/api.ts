@@ -11,21 +11,23 @@ export async function api<T>(path: string, token: string | null, init: RequestIn
   const response = await fetch(`${API_BASE}${path}`, { ...init, headers, cache: "no-store" });
   if (!response.ok) {
     const body = await response.json().catch(() => null) as { error?: { message?: string; code?: string } } | null;
+    if (response.status === 401 && typeof window !== "undefined") {
+      window.dispatchEvent(new Event("gestionpro:unauthorized"));
+    }
     throw new ApiError(body?.error?.message ?? `Request failed (${response.status})`, response.status, body?.error?.code);
   }
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
 
-export function formatMinor(value: string | bigint | number, currency = "EUR") {
+export function formatMinor(value: string | bigint | number, currency = "TND") {
   const minor = BigInt(value);
   const negative = minor < 0n;
   const absolute = negative ? -minor : minor;
-  const whole = absolute / 100n;
-  const fraction = String(absolute % 100n).padStart(2, "0");
-  const number = new Intl.NumberFormat("en-GB").format(whole);
-  const symbol = new Intl.NumberFormat("en-GB", { style: "currency", currency }).formatToParts(0).find((part) => part.type === "currency")?.value ?? currency;
-  return `${negative ? "-" : ""}${symbol}${number}.${fraction}`;
+  const whole = absolute / 1000n;
+  const fraction = String(absolute % 1000n).padStart(3, "0");
+  const number = new Intl.NumberFormat("en-US").format(whole);
+  return `${negative ? "-" : ""}${number}.${fraction} ${currency}`;
 }
 
 export function formatQuantity(value: string | bigint | number, scale = 1000n) {
@@ -42,7 +44,7 @@ export function minorToInput(value: string | bigint | number) {
   const minor = BigInt(value);
   const negative = minor < 0n;
   const absolute = negative ? -minor : minor;
-  return `${negative ? "-" : ""}${absolute / 100n}.${String(absolute % 100n).padStart(2, "0")}`;
+  return `${negative ? "-" : ""}${absolute / 1000n}.${String(absolute % 1000n).padStart(3, "0")}`;
 }
 
 export function extendedMinor(quantityMilli: string | bigint, unitPriceMinor: string | bigint) {
@@ -53,5 +55,5 @@ export function extendedMinor(quantityMilli: string | bigint, unitPriceMinor: st
 }
 
 export function dateLabel(value: string) {
-  return new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", year: "numeric" }).format(new Date(value));
+  return new Intl.DateTimeFormat("fr-TN", { day: "2-digit", month: "short", year: "numeric" }).format(new Date(value));
 }

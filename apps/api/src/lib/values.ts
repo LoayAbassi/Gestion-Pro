@@ -1,6 +1,6 @@
 export function moneyToMinor(value: string): bigint {
   const [whole = "0", fraction = ""] = value.trim().split(".");
-  return BigInt(whole) * 100n + BigInt((fraction + "00").slice(0, 2));
+  return BigInt(whole) * 1000n + BigInt((fraction + "000").slice(0, 3));
 }
 
 export function quantityToMilli(value: string): bigint {

@@ -3,12 +3,12 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "GestionPro",
-  description: "Wholesale distribution management",
+  description: "Gestion de distribution en gros",
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="en">
+    <html lang="fr-TN">
       <body>{children}</body>
     </html>
   );

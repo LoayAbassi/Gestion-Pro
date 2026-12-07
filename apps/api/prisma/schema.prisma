@@ -11,6 +11,7 @@ model User {
   id           String     @id @default(cuid())
   name         String
   email        String     @unique
+  address      String?
   passwordHash String
   customerId   String?    @unique
   customer     Customer?  @relation(fields: [customerId], references: [id])
@@ -109,6 +110,7 @@ model Product {
   description              String?
   unit                     String             @default("unit")
   salePriceMinor           BigInt             @default(0)
+  purchasePriceMinor       BigInt             @default(0)
   averageCostMinor         BigInt             @default(0)
   averageCostUpdatedAt     DateTime?
   stockQuantityMilli       BigInt             @default(0)
@@ -175,7 +177,7 @@ model SalesDelivery {
   confirmedById     String
   confirmedBy       User               @relation(fields: [confirmedById], references: [id])
   status            String             @default("CONFIRMED")
-  currency          String             @default("EUR")
+  currency          String             @default("TND")
   subtotalMinor     BigInt
   reversedAt        DateTime?
   reversedById      String?
@@ -214,7 +216,7 @@ model SupplierBill {
   createdBy         User               @relation(fields: [createdById], references: [id])
   status            String             @default("DRAFT")
   supplierReference String?
-  currency          String             @default("EUR")
+  currency          String             @default("TND")
   totalMinor        BigInt             @default(0)
   lines             SupplierBillLine[]
   validatedAt       DateTime?
@@ -357,7 +359,7 @@ model Expense {
   category          ExpenseCategory @relation(fields: [categoryId], references: [id])
   description       String
   amountMinor       BigInt
-  currency          String          @default("EUR")
+  currency          String          @default("TND")
   status            String          @default("POSTED")
   incurredAt        DateTime        @default(now())
   createdById       String

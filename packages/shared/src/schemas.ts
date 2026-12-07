@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const moneyInput = z.string().trim().regex(/^\d{1,12}(?:\.\d{1,2})?$/, "Enter an amount with up to two decimal places");
+export const moneyInput = z.string().trim().regex(/^\d{1,12}(?:\.\d{1,3})?$/, "Saisissez un montant avec au plus trois décimales");
 export const quantityInput = z.string().trim()
   .regex(/^\d{1,9}(?:\.\d{1,3})?$/, "Enter a quantity with up to three decimal places")
   .refine((value) => BigInt(value.replace(".", "")) > 0n, "Quantity must be greater than zero");
@@ -17,6 +17,7 @@ export const productSchema = z.object({
   description: optionalText,
   unit: z.string().trim().min(1).max(24).default("unit"),
   salePrice: moneyInput,
+  purchasePrice: moneyInput.default("0"),
 });
 
 export const partySchema = z.object({

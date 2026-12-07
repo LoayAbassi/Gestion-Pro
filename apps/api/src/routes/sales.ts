@@ -120,7 +120,7 @@ router.post("/requests/:id/confirm", requireAdmin, async (request, response) => 
       const created = await tx.salesDelivery.create({
         data: {
           reference: newReference("DEL"), requestId: order.id, customerId: order.customerId, confirmedById: actor.id,
-          subtotalMinor, currency: "EUR",
+          subtotalMinor, currency: "TND",
           lines: { create: totals.map(({ line, saleAmountMinor, costAmountMinor }) => ({
             productId: line.productId, productNameSnapshot: line.product.name, skuSnapshot: line.product.sku,
             quantityMilli: line.quantityMilli, unitPriceMinor: line.unitPriceMinor, saleAmountMinor,

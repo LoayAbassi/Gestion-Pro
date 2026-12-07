@@ -11,7 +11,7 @@ router.use(requireAdmin);
 
 router.get("/balance", async (_request, response) => {
   const products = await prisma.product.findMany({ where: { deletedAt: null }, orderBy: { name: "asc" } });
-  response.json({ data: toJsonSafe(products.map((product) => ({ id: product.id, sku: product.sku, name: product.name, unit: product.unit, quantityMilli: product.stockQuantityMilli, averageCostMinor: product.averageCostMinor }))) });
+  response.json({ data: toJsonSafe(products.map((product) => ({ id: product.id, sku: product.sku, name: product.name, unit: product.unit, stockQuantityMilli: product.stockQuantityMilli, purchasePriceMinor: product.purchasePriceMinor, averageCostMinor: product.averageCostMinor }))) });
 });
 
 router.get("/movements", async (request, response) => {

@@ -159,8 +159,8 @@ router.post("/suppliers/:id/payments/:paymentId/reverse", async (request, respon
   }
 });
 
-router.get("/expense-categories", async (_request, response) => {
-  const data = await prisma.expenseCategory.findMany({ where: { deletedAt: null }, orderBy: { name: "asc" } });
+router.get("/expense-categories", async (request, response) => {
+  const data = await prisma.expenseCategory.findMany({ where: request.query.includeDeleted === "true" ? {} : { deletedAt: null }, orderBy: { name: "asc" } });
   response.json({ data });
 });
 router.post("/expense-categories", async (request, response) => {
@@ -172,6 +172,21 @@ router.post("/expense-categories", async (request, response) => {
   const category = await prisma.expenseCategory.create({ data: { name } });
   await writeAudit(prisma.auditEvent, getAuthUser(request).id, "CREATE", "ExpenseCategory", category.id, undefined, category, request.ip);
   response.status(201).json({ data: category });
+});
+router.patch("/expense-categories/:id", async (request, response) => {
+  const name = typeof request.body?.name === "string" ? request.body.name.trim() : "";
+  if (!name || name.length > 80) {
+    response.status(400).json({ error: { code: "VALIDATION_ERROR", message: "Le nom de la categorie est obligatoire" } });
+    return;
+  }
+  const before = await prisma.expenseCategory.findFirst({ where: { id: routeParam(request), deletedAt: null } });
+  if (!before) {
+    response.status(404).json({ error: { code: "NOT_FOUND", message: "Categorie introuvable" } });
+    return;
+  }
+  const after = await prisma.expenseCategory.update({ where: { id: before.id }, data: { name } });
+  await writeAudit(prisma.auditEvent, getAuthUser(request).id, "UPDATE", "ExpenseCategory", after.id, before, after, request.ip);
+  response.json({ data: after });
 });
 router.delete("/expense-categories/:id", async (request, response) => {
   const category = await prisma.expenseCategory.findUnique({ where: { id: routeParam(request) } });
@@ -194,8 +209,8 @@ router.post("/expense-categories/:id/restore", async (request, response) => {
   response.json({ data: after });
 });
 
-router.get("/expenses", async (_request, response) => {
-  const data = await prisma.expense.findMany({ where: { deletedAt: null }, include: { category: true }, orderBy: { incurredAt: "desc" }, take: 500 });
+router.get("/expenses", async (request, response) => {
+  const data = await prisma.expense.findMany({ where: request.query.includeDeleted === "true" ? {} : { deletedAt: null }, include: { category: true }, orderBy: { incurredAt: "desc" }, take: 500 });
   response.json({ data: toJsonSafe(data) });
 });
 router.post("/expenses", async (request, response) => {
@@ -217,6 +232,33 @@ router.post("/expenses", async (request, response) => {
   await writeAudit(prisma.auditEvent, getAuthUser(request).id, "POST_EXPENSE", "Expense", expense.id, undefined, expense, request.ip);
   response.status(201).json({ data: toJsonSafe(expense) });
 });
+router.patch("/expenses/:id", async (request, response) => {
+  const parsed = expenseSchema.safeParse(request.body);
+  if (!parsed.success) {
+    response.status(400).json({ error: { code: "VALIDATION_ERROR", message: "Verifiez les champs de la charge", details: parsed.error.flatten() } });
+    return;
+  }
+  const before = await prisma.expense.findFirst({ where: { id: routeParam(request), deletedAt: null }, include: { category: true } });
+  if (!before) {
+    response.status(404).json({ error: { code: "NOT_FOUND", message: "Charge introuvable" } });
+    return;
+  }
+  if (before.status !== "POSTED") {
+    response.status(409).json({ error: { code: "INVALID_STATE", message: "Une charge contrepassée ne peut plus etre modifiee" } });
+    return;
+  }
+  const category = await prisma.expenseCategory.findFirst({ where: { id: parsed.data.categoryId, deletedAt: null } });
+  if (!category) {
+    response.status(400).json({ error: { code: "INVALID_CATEGORY", message: "Choisissez une categorie active" } });
+    return;
+  }
+  const after = await prisma.expense.update({ where: { id: before.id }, data: {
+    categoryId: category.id, description: parsed.data.description, amountMinor: moneyToMinor(parsed.data.amount),
+    incurredAt: parsed.data.incurredAt ? new Date(parsed.data.incurredAt) : before.incurredAt,
+  }, include: { category: true } });
+  await writeAudit(prisma.auditEvent, getAuthUser(request).id, "UPDATE", "Expense", after.id, before, after, request.ip);
+  response.json({ data: toJsonSafe(after) });
+});
 router.post("/expenses/:id/reverse", async (request, response) => {
   const reason = typeof request.body?.reason === "string" ? request.body.reason.trim() : "";
   if (reason.length < 3 || reason.length > 500) {
@@ -235,6 +277,32 @@ router.post("/expenses/:id/reverse", async (request, response) => {
   const actor = getAuthUser(request);
   const after = await prisma.expense.update({ where: { id: expense.id }, data: { status: "REVERSED", reversedAt: new Date(), reversedById: actor.id, reversalReason: reason } });
   await writeAudit(prisma.auditEvent, actor.id, "REVERSE", "Expense", expense.id, expense, after, request.ip);
+  response.json({ data: toJsonSafe(after) });
+});
+router.delete("/expenses/:id", async (request, response) => {
+  const before = await prisma.expense.findUnique({ where: { id: routeParam(request) } });
+  if (!before || before.deletedAt) {
+    response.status(404).json({ error: { code: "NOT_FOUND", message: "Charge introuvable" } });
+    return;
+  }
+  if (before.status !== "REVERSED") {
+    response.status(409).json({ error: { code: "POSTED_RECORD", message: "Contrepassez la charge avant de l'archiver" } });
+    return;
+  }
+  const actor = getAuthUser(request);
+  const after = await prisma.expense.update({ where: { id: before.id }, data: { deletedAt: new Date(), deletedById: actor.id } });
+  await writeAudit(prisma.auditEvent, actor.id, "SOFT_DELETE", "Expense", after.id, before, after, request.ip);
+  response.json({ data: toJsonSafe(after) });
+});
+router.post("/expenses/:id/restore", async (request, response) => {
+  const before = await prisma.expense.findUnique({ where: { id: routeParam(request) } });
+  if (!before?.deletedAt || before.status !== "REVERSED") {
+    response.status(404).json({ error: { code: "NOT_FOUND", message: "Archive de charge introuvable" } });
+    return;
+  }
+  const actor = getAuthUser(request);
+  const after = await prisma.expense.update({ where: { id: before.id }, data: { deletedAt: null, deletedById: null } });
+  await writeAudit(prisma.auditEvent, actor.id, "RESTORE", "Expense", after.id, before, after, request.ip);
   response.json({ data: toJsonSafe(after) });
 });
 

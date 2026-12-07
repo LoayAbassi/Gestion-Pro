@@ -4,7 +4,7 @@ import { z } from "zod";
 import { prisma } from "../db.js";
 import { getAuthUser, requireAdmin } from "../middleware/auth.js";
 import { writeAudit } from "../lib/audit.js";
-import { toJsonSafe } from "../lib/values.js";
+import { multiplyQuantityByUnitPrice, toJsonSafe } from "../lib/values.js";
 import { routeParam } from "../lib/route-param.js";
 
 const router = Router();
@@ -38,8 +38,10 @@ router.get("/dashboard", async (request, response) => {
 });
 
 router.get("/reports/profit", requireAdmin, async (request, response) => {
-  const from = typeof request.query.from === "string" ? new Date(request.query.from) : new Date(new Date().getFullYear(), 0, 1);
-  const to = typeof request.query.to === "string" ? new Date(request.query.to) : new Date();
+  const fromValue = typeof request.query.from === "string" ? request.query.from : `${new Date().getUTCFullYear()}-01-01`;
+  const toValue = typeof request.query.to === "string" ? request.query.to : new Date().toISOString().slice(0, 10);
+  const from = new Date(fromValue.length === 10 ? `${fromValue}T00:00:00.000Z` : fromValue);
+  const to = new Date(toValue.length === 10 ? `${toValue}T23:59:59.999Z` : toValue);
   if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || from > to) {
     response.status(400).json({ error: { code: "INVALID_DATE_RANGE", message: "Provide a valid date range" } });
     return;
@@ -47,7 +49,7 @@ router.get("/reports/profit", requireAdmin, async (request, response) => {
   const deliveries = await prisma.salesDelivery.findMany({ where: { status: "CONFIRMED", createdAt: { gte: from, lte: to } }, include: { lines: true } });
   const monthly = new Map<string, { salesMinor: bigint; costMinor: bigint; profitMinor: bigint }>();
   for (const delivery of deliveries) {
-    const key = `${delivery.createdAt.getFullYear()}-${String(delivery.createdAt.getMonth() + 1).padStart(2, "0")}`;
+    const key = `${delivery.createdAt.getUTCFullYear()}-${String(delivery.createdAt.getUTCMonth() + 1).padStart(2, "0")}`;
     const row = monthly.get(key) ?? { salesMinor: 0n, costMinor: 0n, profitMinor: 0n };
     for (const line of delivery.lines) {
       row.salesMinor += line.saleAmountMinor;
@@ -58,8 +60,18 @@ router.get("/reports/profit", requireAdmin, async (request, response) => {
   }
   const data = [...monthly.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([month, values]) => ({ month, ...values }));
   const totals = data.reduce((sum, row) => ({ salesMinor: sum.salesMinor + row.salesMinor, costMinor: sum.costMinor + row.costMinor, profitMinor: sum.profitMinor + row.profitMinor }), { salesMinor: 0n, costMinor: 0n, profitMinor: 0n });
-  const expenses = await prisma.expense.aggregate({ where: { status: "POSTED", deletedAt: null, incurredAt: { gte: from, lte: to } }, _sum: { amountMinor: true } });
-  response.json({ data: toJsonSafe({ from, to, monthly: data, totals, expensesMinor: expenses._sum.amountMinor ?? 0n }) });
+  const [expenses, products] = await Promise.all([
+    prisma.expense.aggregate({ where: { status: "POSTED", deletedAt: null, incurredAt: { gte: from, lte: to } }, _sum: { amountMinor: true } }),
+    prisma.product.findMany({ where: { deletedAt: null }, select: { stockQuantityMilli: true, averageCostMinor: true } }),
+  ]);
+  const expensesMinor = expenses._sum.amountMinor ?? 0n;
+  const inventoryValueMinor = products.reduce((sum, product) => sum + multiplyQuantityByUnitPrice(product.stockQuantityMilli, product.averageCostMinor), 0n);
+  response.json({ data: toJsonSafe({
+    from, to, monthly: data, totals, expensesMinor,
+    netProfitMinor: totals.profitMinor - expensesMinor,
+    inventoryValueMinor,
+    deliveryCount: deliveries.length,
+  }) });
 });
 
 router.get("/audit-events", requireAdmin, async (request, response) => {
@@ -74,13 +86,14 @@ router.get("/audit-events", requireAdmin, async (request, response) => {
 });
 
 router.get("/users", requireAdmin, async (request, response) => {
-  const where = request.query.includeDeleted === "true" ? {} : { deletedAt: null };
+  const where = { roles: { some: { role: { name: "CLIENT" } } }, ...(request.query.includeDeleted === "true" ? {} : { deletedAt: null }) };
   const data = await prisma.user.findMany({ where, include: { customer: true, roles: { include: { role: true } } }, orderBy: { name: "asc" } });
   response.json({ data: toJsonSafe(data.map(({ passwordHash: _passwordHash, ...user }) => user)) });
 });
 
 router.post("/users", requireAdmin, async (request, response) => {
-  const schema = z.object({ name: z.string().trim().min(1).max(120), email: z.email(), password: z.string().min(12).max(200), customerId: z.string().min(1) });
+  const schema = z.object({ name: z.string().trim().min(1).max(120), email: z.email(), address: z.string().trim().max(500).optional().or(z.literal("")), password: z.string().min(12).max(200), confirmPassword: z.string().min(1).max(200), customerId: z.string().min(1) })
+    .refine((value) => value.password === value.confirmPassword, { path: ["confirmPassword"], message: "Les mots de passe ne correspondent pas" });
   const parsed = schema.safeParse(request.body);
   if (!parsed.success) {
     response.status(400).json({ error: { code: "VALIDATION_ERROR", message: "Check user fields", details: parsed.error.flatten() } });
@@ -94,12 +107,52 @@ router.post("/users", requireAdmin, async (request, response) => {
   }
   const actor = getAuthUser(request);
   const user = await prisma.user.create({ data: {
-    name: parsed.data.name, email: parsed.data.email.toLowerCase(), passwordHash: await hash(parsed.data.password, 12), customerId: customer.id,
+    name: parsed.data.name, email: parsed.data.email.trim().toLowerCase(), address: parsed.data.address || null, passwordHash: await hash(parsed.data.password, 12), customerId: customer.id,
     roles: { create: { roleId: role.id } },
   }, include: { customer: true, roles: { include: { role: true } } } });
   const { passwordHash: _passwordHash, ...safeUser } = user;
   await writeAudit(prisma.auditEvent, actor.id, "CREATE", "User", user.id, undefined, safeUser, request.ip);
   response.status(201).json({ data: toJsonSafe(safeUser) });
+});
+
+router.patch("/users/:id", requireAdmin, async (request, response) => {
+  const schema = z.object({
+    name: z.string().trim().min(1).max(120), email: z.email(), address: z.string().trim().max(500).optional().or(z.literal("")), customerId: z.string().min(1),
+    password: z.string().min(12).max(200).optional().or(z.literal("")),
+    confirmPassword: z.string().max(200).optional().or(z.literal("")),
+  }).superRefine((value, context) => {
+    if (value.password && value.password !== value.confirmPassword) {
+      context.addIssue({ code: "custom", path: ["confirmPassword"], message: "Les mots de passe ne correspondent pas" });
+    }
+    if (!value.password && value.confirmPassword) {
+      context.addIssue({ code: "custom", path: ["confirmPassword"], message: "Saisissez d'abord un nouveau mot de passe" });
+    }
+  });
+  const parsed = schema.safeParse(request.body);
+  if (!parsed.success) {
+    const passwordMismatch = parsed.error.issues.some((issue) => issue.path.includes("confirmPassword"));
+    response.status(400).json({ error: { code: passwordMismatch ? "PASSWORD_MISMATCH" : "VALIDATION_ERROR", message: passwordMismatch ? "Les mots de passe ne correspondent pas" : "Verifiez les informations du compte", details: parsed.error.flatten() } });
+    return;
+  }
+  const before = await prisma.user.findFirst({ where: { id: routeParam(request), deletedAt: null } });
+  if (!before) {
+    response.status(404).json({ error: { code: "NOT_FOUND", message: "Compte utilisateur introuvable" } });
+    return;
+  }
+  const customer = await prisma.customer.findFirst({ where: { id: parsed.data.customerId, deletedAt: null } });
+  const duplicate = await prisma.user.findFirst({ where: { email: parsed.data.email.toLowerCase(), id: { not: before.id } } });
+  if (!customer || duplicate) {
+    response.status(400).json({ error: { code: !customer ? "INVALID_CUSTOMER" : "EMAIL_IN_USE", message: !customer ? "Choisissez un compte client actif" : "Cette adresse e-mail est deja utilisee" } });
+    return;
+  }
+  const after = await prisma.user.update({ where: { id: before.id }, data: {
+    name: parsed.data.name, email: parsed.data.email.trim().toLowerCase(), address: parsed.data.address || null, customerId: customer.id,
+    ...(parsed.data.password ? { passwordHash: await hash(parsed.data.password, 12) } : {}),
+  }, include: { customer: true, roles: { include: { role: true } } } });
+  const { passwordHash: _passwordHash, ...safeBefore } = before;
+  const { passwordHash: _newPasswordHash, ...safeAfter } = after;
+  await writeAudit(prisma.auditEvent, getAuthUser(request).id, "UPDATE", "User", after.id, safeBefore, safeAfter, request.ip);
+  response.json({ data: toJsonSafe(safeAfter) });
 });
 
 router.delete("/users/:id", requireAdmin, async (request, response) => {
