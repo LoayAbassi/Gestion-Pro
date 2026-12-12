@@ -49,7 +49,7 @@ importers:
         specifier: ^22.19.0
         version: 22.20.7
       prisma:
-        specifier: ^6.19.0
+        specifier: ^6.19.3
         version: 6.19.3(typescript@5.9.3)
       tsx:
         specifier: ^4.20.6
